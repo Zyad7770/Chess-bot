@@ -52,6 +52,7 @@ try:
         CallbackQueryHandler,
         ChatMemberHandler,
         CommandHandler,
+        PollAnswerHandler,
         ContextTypes,
         MessageHandler,
         filters,
@@ -163,7 +164,13 @@ SAFETY_THRESHOLDS = (
     genai_types.HarmBlockThreshold.BLOCK_NONE,
     genai_types.HarmBlockThreshold.OFF,
 )
+# v10 is adaptive: every call starts at the provider's own defaults and a category
+# is only loosened for the chat where a reply was actually blocked. Flip this to
+# True to go back to the v9 behaviour: all four categories relaxed from call one.
+SAFETY_FORCE_RELAXED = True
 _safety_state = {"index": 0, "confirmed": False}
+# chat_id -> the harm categories loosened for that chat, for the rest of the process
+_chat_safety: "OrderedDict[int, set]" = OrderedDict()
 MAX_CONCURRENT_UPDATES = 8      # PTB workers; Gemini calls are additionally capped
 MAX_CONCURRENT_GEMINI = 3
 MAX_OUTPUT_TOKENS = 2048      # headroom: thinking tokens count against this cap
@@ -393,19 +400,63 @@ def next_safety_threshold():
     return current_safety_threshold()
 
 
+def relaxed_categories(chat_id: Optional[int]) -> set:
+    if chat_id is None:
+        return set()
+    return set(_chat_safety.get(chat_id, ()))
+
+
+def _category_name(category) -> str:
+    return str(getattr(category, "name", category))
+
+
+def _blocked_categories(response) -> List[str]:
+    """Which harm categories the provider says it blocked, if it says."""
+    names: List[str] = []
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        ratings = getattr(candidates[0], "safety_ratings", None) if candidates else None
+        for rating in ratings or []:
+            if getattr(rating, "blocked", False):
+                names.append(_category_name(getattr(rating, "category", "")))
+    except Exception:  # noqa: BLE001 - diagnostics never break a reply
+        pass
+    return names
+
+
+def relax_chat_safety(chat_id: int, response) -> List[str]:
+    """Remember, for this chat only, which categories need a looser threshold."""
+    blocked = _blocked_categories(response)
+    if not blocked:
+        blocked = [_category_name(category) for category in SAFETY_CATEGORIES]
+    store = _chat_safety.setdefault(chat_id, set())
+    store.update(blocked)
+    _chat_safety.move_to_end(chat_id)
+    while len(_chat_safety) > MAX_TRACKED_CHATS:
+        _chat_safety.popitem(last=False)
+    return blocked
+
+
 def make_config(
-    model: str, use_thinking: bool, extra_system: str = ""
+    model: str, use_thinking: bool, extra_system: str = "", chat_id: Optional[int] = None
 ) -> "genai_types.GenerateContentConfig":
     options = {
         "system_instruction": SYSTEM_PROMPT + extra_system,
         "temperature": 0.9,
         "top_p": 0.95,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
-        "safety_settings": [
-            genai_types.SafetySetting(category=category, threshold=current_safety_threshold())
-            for category in SAFETY_CATEGORIES
-        ],
     }
+    if SAFETY_FORCE_RELAXED:
+        loosened = {_category_name(category) for category in SAFETY_CATEGORIES}
+    else:
+        loosened = relaxed_categories(chat_id)
+    settings = [
+        genai_types.SafetySetting(category=category, threshold=current_safety_threshold())
+        for category in SAFETY_CATEGORIES
+        if _category_name(category) in loosened
+    ]
+    if settings:
+        options["safety_settings"] = settings
     if use_thinking and model not in _thinking_blocked:
         options["thinking_config"] = genai_types.ThinkingConfig(thinking_level=THINKING_LEVEL)
     try:
@@ -513,8 +564,9 @@ def _response_text(response) -> str:
         return ""
 
 
-async def _call_model(client, model: str, use_thinking: bool, contents, extra_system: str):
-    config = make_config(model, use_thinking, extra_system)
+async def _call_model(client, model: str, use_thinking: bool, contents, extra_system: str,
+                      chat_id: Optional[int] = None):
+    config = make_config(model, use_thinking, extra_system, chat_id)
     async with _gemini_slots:
         return await asyncio.wait_for(
             client.aio.models.generate_content(model=model, contents=contents, config=config),
@@ -522,13 +574,15 @@ async def _call_model(client, model: str, use_thinking: bool, contents, extra_sy
         )
 
 
-async def _attempt_model(client, model: str, contents, extra_system: str, budget: List[int]):
+async def _attempt_model(client, model: str, contents, extra_system: str, budget: List[int],
+                         chat_id: Optional[int] = None):
     """One model, up to MODEL_ATTEMPTS tries. Returns (outcome, text, error).
 
     outcome: ok | next_model | abort. budget is a one-item list: the calls left
     across every model for this reply.
     """
     use_thinking = model not in _thinking_blocked
+    relaxed_once = False
     last_error: Optional[BaseException] = None
     for attempt in range(1, MODEL_ATTEMPTS + 1):
         while True:
@@ -536,7 +590,7 @@ async def _attempt_model(client, model: str, contents, extra_system: str, budget
                 return ("next_model", "", last_error)
             budget[0] -= 1
             try:
-                response = await _call_model(client, model, use_thinking, contents, extra_system)
+                response = await _call_model(client, model, use_thinking, contents, extra_system, chat_id)
             except Exception as exc:  # noqa: BLE001 - classified just below
                 last_error = exc
                 # A rejected thinking_level must be retried on the same model first:
@@ -581,10 +635,27 @@ async def _attempt_model(client, model: str, contents, extra_system: str, budget
             text = _response_text(response)
             if not text:
                 detail = _empty_detail(response)
+                finish = _finish_name(response)
                 last_error = RuntimeError(f"empty response ({detail})")
                 log.warning("gemini empty model=%s attempt=%d %s", model, attempt, detail)
+                # A safety block is worth exactly one relaxed retry of this same turn.
+                if (
+                    finish == "SAFETY"
+                    and not relaxed_once
+                    and not SAFETY_FORCE_RELAXED
+                    and chat_id is not None
+                ):
+                    loosened = relax_chat_safety(chat_id, response)
+                    relaxed_once = True
+                    log.warning(
+                        "gemini safety relaxed chat=%s categories=%s threshold=%s",
+                        chat_id,
+                        ",".join(loosened) or "-",
+                        getattr(current_safety_threshold(), "name", "?"),
+                    )
+                    continue
                 # An empty turn is often thinking tokens eating the output budget,
-                # so the first retry drops thinking on the same model.
+                # so the next retry drops thinking on the same model.
                 if use_thinking:
                     _thinking_blocked.add(model)
                     use_thinking = False
@@ -609,6 +680,16 @@ def _looks_like_safety_error(exc: BaseException) -> bool:
         return False
     text = str(exc).lower()
     return "safety" in text or "threshold" in text or "harm_block" in text
+
+
+def _finish_name(response) -> str:
+    """The candidate's finish reason as a plain name, e.g. SAFETY or MAX_TOKENS."""
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        finish = getattr(candidates[0], "finish_reason", None) if candidates else None
+        return str(getattr(finish, "name", finish) or "")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _empty_detail(response) -> str:
@@ -644,7 +725,9 @@ def _empty_detail(response) -> str:
     return " ".join(bits) or "no-detail"
 
 
-async def generate_reply(contents: List["genai_types.Content"], extra_system: str = "") -> str:
+async def generate_reply(
+    contents: List["genai_types.Content"], extra_system: str = "", chat_id: Optional[int] = None
+) -> str:
     client = gemini_client()
     last_error: Optional[BaseException] = None
     budget = [MAX_MODEL_TRIES]
@@ -652,7 +735,7 @@ async def generate_reply(contents: List["genai_types.Content"], extra_system: st
         if budget[0] <= 0:
             log.warning("gemini stopped after %d calls without an answer", MAX_MODEL_TRIES)
             break
-        outcome, text, error = await _attempt_model(client, model, contents, extra_system, budget)
+        outcome, text, error = await _attempt_model(client, model, contents, extra_system, budget, chat_id)
         if outcome == "ok":
             if not _safety_state["confirmed"]:
                 _safety_state["confirmed"] = True
@@ -1130,10 +1213,13 @@ def help_text(mention: str) -> str:
         "وانت بتلعب مش محتاج تناديني: ابعت النقلة لوحدها زي e4 أو Nf3.\n\n"
         "مين الجاسوس:\n"
         "/spy — جولة جديدة (٣ لـ ١٢ لاعب)\n"
-        "/vote — التصويت على الجاسوس\n"
+        "/vote — التصويت على الجاسوس (بول رسمي بأسماء اللي صوّتوا)\n"
         "/reveal — البادي بس: يقفل الجولة ويكشف\n"
         "/stop — البادي بس: يلغي الجولة\n"
-        "/word — يبعتلك كلمتك في الخاص (أو اكتب كلمتي)\n\n"
+        "/word — يبعتلك كلمتك في الخاص (أو اكتب كلمتي)\n"
+        "/next — الدور على مين يسأل مين (اختياري)\n"
+        "/top — ترتيب النقط في الجروب\n"
+        "/me — نقطك انت\n\n"
         "مش برد على كل رسالة، بس لما تناديني. وكلامي قصير عشان ده جروب مش محاضرة."
     )
 
@@ -1331,7 +1417,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
     try:
-        reply = await generate_reply(build_contents(state), extra_system)
+        reply = await generate_reply(build_contents(state), extra_system, chat_id=chat.id)
     except Exception as exc:  # noqa: BLE001 - never let one message kill the bot
         log.warning("chat %s: no model answered (%s)", chat.id, _short_error(exc))
         if now - state.last_notice_at > ERROR_NOTICE_WINDOW:
@@ -1363,6 +1449,19 @@ SPY_MIN_PLAYERS = 3
 SPY_MAX_PLAYERS = 12
 SPY_ROUND_MINUTES = 15
 SPY_SPY_WORD = "انت الجاسوس 🤫"
+# "poll" uses a native Telegram poll (voter names visible). A poll cannot refuse a
+# self-vote or a vote from someone outside the round, so "buttons" is kept as a
+# switch: flip this to "buttons" and the game is back to the old strict ballot.
+SPY_VOTE_MODE = "poll"
+SPY_POLL_MAX_OPTIONS = 10     # Telegram's hard limit for one poll
+
+# Scoring. All the numbers live here so they are easy to tune.
+SPY_POINTS_VOTED_OUT = 1      # each player who voted for the spy, when the group catches him
+SPY_POINTS_SURVIVED = 2       # the spy, when the group fails to catch him
+SPY_POINTS_GUESS = 1          # the spy, on top of the above, for guessing the real word
+SPY_GUESS_OPTIONS = 6         # how many words the spy picks from
+SPY_TOP_LIMIT = 10            # leaderboard size
+SPY_ORDER_MAX_NAME = 20       # a long display name is shortened so one line stays one line
 SPY_JOIN = "spy:join"
 SPY_START = "spy:start"
 SPY_WORD = "spy:word"
@@ -1412,6 +1511,17 @@ class SpyRound:
         self.votes: Dict[int, int] = {}
         self.lobby_id: Optional[int] = None
         self.vote_id: Optional[int] = None
+        self.poll_id: Optional[str] = None
+        self.poll_message_id: Optional[int] = None
+        self.poll_targets: List[int] = []      # option index -> player id
+        self.voter_names: Dict[int, str] = {}  # voter id -> name, for the reveal
+        self.finished = False                  # the round is over, only the guess is left
+        self.guess_options: List[str] = []
+        self.guess_message_id: Optional[int] = None
+        self.guess_done = False
+        self.order: List["tuple[int, int]"] = []   # (asker id, target id), a full cycle
+        self.order_index = 0                       # how many pairs /next has walked through
+        self.order_message_id: Optional[int] = None
         self.created_at = created_at
         self.timeout_task: Optional[object] = None
         self.message_ids: set = set()
@@ -1419,6 +1529,9 @@ class SpyRound:
 
 
 _spy_rounds: Dict[int, SpyRound] = {}
+_spy_polls: Dict[str, int] = {}     # poll_id -> chat id, because PollAnswer has no chat
+# chat id -> {"points": {user id: points}, "names": {user id: name}}. RAM only.
+_spy_scores: "OrderedDict[int, Dict[str, Dict[int, object]]]" = OrderedDict()
 _spy_counter = 0
 
 
@@ -1432,6 +1545,8 @@ def spy_clear(chat_id: int) -> None:
     round_ = _spy_rounds.pop(chat_id, None)
     if round_ is None:
         return
+    if round_.poll_id:
+        _spy_polls.pop(round_.poll_id, None)
     task = round_.timeout_task
     if task is not None:
         try:
@@ -1517,6 +1632,9 @@ async def spy_send_word(context, message, user, chat) -> None:
     if round_ is None:
         await _safe_reply(message, "مفيش جولة شغالة دلوقتي. اكتب /spy ونبدأ.")
         return
+    if round_.finished:
+        await _safe_reply(message, "الجولة دي خلصت. اكتبوا /spy لجولة جديدة.")
+        return
     if not round_.locked:
         await _safe_reply(message, "استنوا البادي يضغط \"يلا نبدأ\" الأول.")
         return
@@ -1596,6 +1714,50 @@ def spy_lobby_keyboard(round_: SpyRound) -> "InlineKeyboardMarkup":
     )
 
 
+_AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+
+
+def spy_ar_num(number: int) -> str:
+    """1 -> ١, so the list reads naturally in Arabic."""
+    return str(number).translate(_AR_DIGITS)
+
+
+def spy_short_name(name: str) -> str:
+    name = (name or "").strip() or "؟"
+    if len(name) <= SPY_ORDER_MAX_NAME:
+        return name
+    return name[: SPY_ORDER_MAX_NAME - 1].rstrip() + "…"
+
+
+def spy_build_order(round_: SpyRound) -> None:
+    """A shuffled full cycle: everyone asks once and is asked once."""
+    ids = list(round_.players.keys())
+    random.shuffle(ids)
+    total = len(ids)
+    round_.order = [(ids[i], ids[(i + 1) % total]) for i in range(total)] if total > 1 else []
+    round_.order_index = 0
+
+
+def spy_order_text(round_: SpyRound) -> str:
+    lines = ["ترتيب الأسئلة 🗣️"]
+    for position, (asker, target) in enumerate(round_.order, start=1):
+        lines.append(
+            f"{spy_ar_num(position)}. {spy_short_name(round_.players.get(asker, ''))}"
+            f" يسأل {spy_short_name(round_.players.get(target, ''))}"
+        )
+    lines.append("اكتبوا /next للدور اللي بعده، و/vote لما تخلصوا.")
+    return "\n".join(lines)
+
+
+def spy_order_line(round_: SpyRound) -> str:
+    """The single line /next posts for the pair it is on."""
+    asker, target = round_.order[round_.order_index]
+    return (
+        f"الدور على {spy_short_name(round_.players.get(asker, ''))}"
+        f" يسأل {spy_short_name(round_.players.get(target, ''))}"
+    )
+
+
 def spy_vote_text(round_: SpyRound) -> str:
     voted = len(round_.votes)
     total = len(round_.players)
@@ -1621,7 +1783,85 @@ def spy_vote_keyboard(round_: SpyRound) -> "InlineKeyboardMarkup":
     return InlineKeyboardMarkup(rows)
 
 
-def spy_result_text(round_: SpyRound) -> str:
+def spy_board(chat_id: int) -> Dict[str, Dict[int, object]]:
+    board = _spy_scores.get(chat_id)
+    if board is None:
+        board = {"points": {}, "names": {}}
+        _spy_scores[chat_id] = board
+        while len(_spy_scores) > MAX_TRACKED_CHATS:
+            _spy_scores.popitem(last=False)
+    _spy_scores.move_to_end(chat_id)
+    return board
+
+
+def spy_award(chat_id: int, user_id: int, name: str, points: int) -> int:
+    """Add points for one person in one chat, and return their new total."""
+    board = spy_board(chat_id)
+    board["points"][user_id] = int(board["points"].get(user_id, 0)) + points
+    if name:
+        board["names"][user_id] = name
+    return int(board["points"][user_id])
+
+
+def spy_points_of(chat_id: int, user_id: int) -> int:
+    return int(_spy_scores.get(chat_id, {}).get("points", {}).get(user_id, 0))
+
+
+def spy_top_text(chat_id: int) -> str:
+    board = _spy_scores.get(chat_id) or {"points": {}, "names": {}}
+    points = board["points"]
+    if not points:
+        return "لسه محدش خد نقط. اكتبوا /spy وابدأوا، وأول ما حد يكسب هتلاقيه هنا."
+    names = board["names"]
+    rows = sorted(points.items(), key=lambda item: (-int(item[1]), str(names.get(item[0], ""))))
+    lines = ["ترتيب النقط في الجروب:"]
+    for place, (user_id, score) in enumerate(rows[:SPY_TOP_LIMIT], 1):
+        lines.append(f"{place}. {names.get(user_id, '؟')} — {score}")
+    return "\n".join(lines)
+
+
+def spy_my_text(chat_id: int, user) -> str:
+    name = display_name(user)
+    points = spy_points_of(chat_id, user.id)
+    if points <= 0:
+        return f"يا {name}، لسه معندكش نقط. الجولة الجاية بتاعتك 💪"
+    return f"يا {name}، معاك {points} نقطة."
+
+
+def spy_vote_counts(round_: SpyRound) -> Dict[int, int]:
+    counts: Dict[int, int] = {}
+    for target in round_.votes.values():
+        counts[target] = counts.get(target, 0) + 1
+    return counts
+
+
+def spy_group_won(round_: SpyRound) -> bool:
+    """The group wins only when the spy is the single most-voted player."""
+    counts = spy_vote_counts(round_)
+    if not counts:
+        return False
+    top = max(counts.values())
+    leaders = [user_id for user_id, votes in counts.items() if votes == top]
+    return len(leaders) == 1 and leaders[0] == round_.spy_id
+
+
+def spy_score_round(round_: SpyRound) -> List[str]:
+    """Award the round's points and return the lines for the reveal."""
+    awarded: List[str] = []
+    if spy_group_won(round_):
+        for voter_id, target in round_.votes.items():
+            if target == round_.spy_id and voter_id in round_.players:
+                name = round_.players[voter_id]
+                spy_award(round_.chat_id, voter_id, name, SPY_POINTS_VOTED_OUT)
+                awarded.append(f"{name} +{SPY_POINTS_VOTED_OUT}")
+    else:
+        name = round_.players.get(round_.spy_id, "؟")
+        spy_award(round_.chat_id, round_.spy_id, name, SPY_POINTS_SURVIVED)
+        awarded.append(f"{name} +{SPY_POINTS_SURVIVED}")
+    return awarded
+
+
+def spy_result_text(round_: SpyRound, awarded: Optional[List[str]] = None) -> str:
     counts: Dict[int, int] = {}
     for target in round_.votes.values():
         counts[target] = counts.get(target, 0) + 1
@@ -1631,6 +1871,13 @@ def spy_result_text(round_: SpyRound) -> str:
         f"الجاسوس كان: {spy_name}",
         f"الكلمة كانت: {round_.word} (فئة: {round_.category})",
     ]
+    if round_.votes:
+        lines.append("مين صوت على مين:")
+        for voter_id, target in round_.votes.items():
+            voter = round_.voter_names.get(voter_id) or round_.players.get(voter_id, "؟")
+            target_name = round_.players.get(target, "؟")
+            mark = "" if voter_id in round_.players else " (مش لاعب)"
+            lines.append(f"{voter}{mark} صوّت على {target_name}")
     if not counts:
         lines.append("محدش صوّت، فالجاسوس كسب 😈")
         return "\n".join(lines)
@@ -1645,6 +1892,8 @@ def spy_result_text(round_: SpyRound) -> str:
         lines.append("التصويت اتقسم، والجاسوس كسب 😈")
     else:
         lines.append(f"اللاعبين صوّتوا لـ {round_.players.get(leaders[0], '؟')}، والجاسوس كسب 😈")
+    if awarded:
+        lines.append("النقط: " + "، ".join(awarded))
     return "\n".join(lines)
 
 
@@ -1680,6 +1929,8 @@ def spy_schedule_timeout(bot, chat_id: int, round_id: int):
         if round_ is None or round_.round_id != round_id:
             return
         _spy_rounds.pop(chat_id, None)
+        if round_.finished:
+            return
         try:
             await bot.send_message(
                 chat_id,
@@ -1704,9 +1955,12 @@ async def cmd_spy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         await _safe_reply(message, f"اللعبة دي للجروبات، ومحتاجة {SPY_MIN_PLAYERS} لاعبين على الأقل.")
         return
-    if spy_get(chat.id) is not None:
+    existing = spy_get(chat.id)
+    if existing is not None and not existing.finished:
         await _safe_reply(message, "فيه جولة شغالة دلوقتي. خلصوها، أو البادي يكتب /stop.")
         return
+    if existing is not None:
+        spy_clear(chat.id)          # the last round is over, a new one can start
     round_ = SpyRound(
         round_id=spy_next_id(), chat_id=chat.id, host_id=user.id, created_at=time.monotonic()
     )
@@ -1762,6 +2016,7 @@ async def _spy_start(query, round_: SpyRound, user, bot) -> None:
     round_.spy_id = random.choice(list(round_.players.keys()))
     round_.locked = True
     round_.votes.clear()
+    spy_build_order(round_)
     await spy_answer(query, "يلا بينا 🕵️")
     # A brand new message at the bottom of the chat, with the button on it: editing
     # the old lobby can fail or get scrolled away, so this is the one people see.
@@ -1780,10 +2035,23 @@ async def _spy_start(query, round_: SpyRound, user, bot) -> None:
         round_.announced = True
     except Exception as exc:  # noqa: BLE001 - the round is already live
         log.warning("spy: could not post the category and word button: %s", exc)
+    # Who asks whom, right after the category: the chain is built but never required,
+    # the group can ignore it and go straight to /vote.
+    try:
+        sent = await bot.send_message(round_.chat_id, spy_order_text(round_))
+        order_id = getattr(sent, "message_id", None)
+        if order_id:
+            round_.order_message_id = order_id
+            round_.message_ids.add(order_id)
+    except Exception as exc:  # noqa: BLE001 - the round is already live
+        log.warning("spy: could not post the question order: %s", exc)
     await spy_edit(query, spy_lobby_text(round_), spy_lobby_keyboard(round_))
 
 
 async def _spy_word(query, round_: SpyRound, user) -> None:
+    if round_.finished:
+        await spy_answer(query, "الجولة دي خلصت.")
+        return
     if not round_.locked:
         await spy_answer(query, "استنى البادي يضغط \"يلا نبدأ\" الأول.")
         return
@@ -1839,6 +2107,8 @@ async def _handle_spy_callback(query, context) -> None:
         await _spy_word(query, round_, user)
     elif action == "vote":
         await _spy_vote(query, round_, user, target)
+    elif action == "guess":
+        await _spy_guess(query, round_, user, target)
     else:
         await spy_answer(query, "مش فاهم الضغطة دي.")
 
@@ -1854,6 +2124,156 @@ async def on_spy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await spy_answer(query, "حصلت مشكلة صغيرة، جرب تاني.")
 
 
+async def spy_post_guess(bot, chat_id: int, round_: SpyRound) -> None:
+    """Six buttons for the spy, five decoys from the same category."""
+    pool = [word for word in SPY_WORDS.get(round_.category, ()) if word != round_.word]
+    if not pool:
+        return
+    picks = random.sample(pool, min(SPY_GUESS_OPTIONS - 1, len(pool)))
+    options = picks + [round_.word]
+    random.shuffle(options)
+    round_.guess_options = options
+    buttons = [
+        InlineKeyboardButton(word[:24], callback_data=f"spy:guess:{round_.round_id}:{index}")
+        for index, word in enumerate(options)
+    ]
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    spy_name = round_.players.get(round_.spy_id, "؟")
+    try:
+        sent = await bot.send_message(
+            chat_id,
+            f"يا {spy_name}، الكلمة الصح من {len(options)} اختيارات إيه؟ 👇",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+    except Exception as exc:  # noqa: BLE001 - the round result is already posted
+        log.warning("spy: could not post the guess: %s", exc)
+        return
+    round_.guess_message_id = getattr(sent, "message_id", None)
+    if round_.guess_message_id:
+        round_.message_ids.add(round_.guess_message_id)
+
+
+async def _spy_guess(query, round_: SpyRound, user, index: int) -> None:
+    if not round_.finished:
+        await spy_answer(query, "الجولة لسه ما خلصتش.")
+        return
+    if user.id != round_.spy_id:
+        await spy_answer(query, "مش دورك 😄", alert=True)
+        return
+    if round_.guess_done:
+        await spy_answer(query, "انت خمّنت خلاص.")
+        return
+    if not (0 <= index < len(round_.guess_options)):
+        await spy_answer(query, "الاختيار ده مش موجود.")
+        return
+    pick = round_.guess_options[index]
+    correct = pick == round_.word
+    round_.guess_done = True
+    spy_name = round_.players.get(round_.spy_id, "؟")
+    total = spy_points_of(round_.chat_id, round_.spy_id)
+    if correct:
+        total = spy_award(round_.chat_id, round_.spy_id, spy_name, SPY_POINTS_GUESS)
+    await spy_answer(
+        query,
+        (f"صح! الكلمة كانت {round_.word}، وخدت {SPY_POINTS_GUESS} نقطة." if correct
+         else f"غلط. الكلمة كانت {round_.word}."),
+        alert=True,
+    )
+    if correct:
+        line = (
+            f"{spy_name} عرف الكلمة الصح: {round_.word} 🔥 "
+            f"وخد {SPY_POINTS_GUESS} نقطة زيادة، وبقى معاه {total}."
+        )
+    else:
+        line = f"{spy_name} خمّن {pick} وطلع غلط. الكلمة كانت {round_.word}. معاه {total} نقطة."
+    try:
+        await query.edit_message_text(line)
+    except Exception as exc:  # noqa: BLE001 - the outcome is already answered privately
+        log.info("spy: could not close the guess message: %s", exc)
+    spy_clear(round_.chat_id)
+
+
+async def spy_start_poll(bot, chat_id: int, round_: SpyRound) -> bool:
+    """Post the native poll. False when Telegram refused it."""
+    targets = list(round_.players.keys())
+    try:
+        sent = await bot.send_poll(
+            chat_id=chat_id,
+            question="مين الجاسوس؟ 🕵️",
+            options=[round_.players[uid] or "؟" for uid in targets],
+            is_anonymous=False,
+            allows_multiple_answers=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - the buttons are the fallback
+        log.warning("spy: could not post the poll: %s", exc)
+        return False
+    poll = getattr(sent, "poll", None)
+    poll_id = getattr(poll, "id", None)
+    message_id = getattr(sent, "message_id", None)
+    round_.poll_id = poll_id
+    round_.poll_message_id = message_id
+    round_.poll_targets = targets
+    if poll_id:
+        _spy_polls[poll_id] = chat_id
+    if message_id:
+        round_.message_ids.add(message_id)
+    log.info("spy: chat %s poll started with %d options", chat_id, len(targets))
+    return True
+
+
+async def _handle_poll_answer(answer) -> None:
+    chat_id = _spy_polls.get(answer.poll_id)
+    if chat_id is None:
+        return
+    round_ = spy_get(chat_id)
+    if round_ is None or round_.poll_id != answer.poll_id:
+        _spy_polls.pop(answer.poll_id, None)
+        return
+    voter = getattr(answer, "user", None)
+    if voter is None:                      # a vote from a channel, nobody to name
+        return
+    options = list(answer.option_ids or [])
+    if not options:                        # the voter took the vote back
+        round_.votes.pop(voter.id, None)
+        round_.voter_names.pop(voter.id, None)
+        log.info("spy: chat %s voter %s took the vote back", chat_id, voter.id)
+        return
+    index = options[0]
+    if not (0 <= index < len(round_.poll_targets)):
+        return
+    target = round_.poll_targets[index]
+    round_.votes[voter.id] = target
+    round_.voter_names[voter.id] = display_name(voter)
+    log.info("spy: chat %s voter %s -> %s", chat_id, voter.id, target)
+
+
+async def on_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    answer = update.poll_answer
+    if answer is None:
+        return
+    try:
+        await _handle_poll_answer(answer)
+    except Exception as exc:  # noqa: BLE001 - one bad vote must never break the round
+        log.exception("spy: poll answer failed: %s", exc)
+
+
+async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+    await _safe_reply(message, spy_top_text(chat.id))
+
+
+async def cmd_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if chat is None or message is None or user is None:
+        return
+    await _safe_reply(message, spy_my_text(chat.id, user))
+
+
 async def cmd_vote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     message = update.effective_message
@@ -1864,15 +2284,28 @@ async def cmd_vote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if round_ is None:
         await _safe_reply(message, "مفيش جولة شغالة. اكتب /spy ونبدأ.")
         return
+    if round_.finished:
+        await _safe_reply(message, "الجولة دي خلصت. اكتبوا /spy لجولة جديدة.")
+        return
     if not round_.locked:
         await _safe_reply(message, "الجولة لسه ما بدأتش. البادي يضغط \"يلا نبدأ\" الأول.")
         return
     if user.id not in round_.players:
         await _safe_reply(message, "انت مش في الجولة دي.")
         return
-    if round_.vote_id is not None:
+    if round_.vote_id is not None or round_.poll_id is not None:
         await _safe_reply(message, "التصويت بدأ خلاص، صوت من الرسالة اللي فوق.")
         return
+    if SPY_VOTE_MODE == "poll":
+        if len(round_.players) <= SPY_POLL_MAX_OPTIONS:
+            if await spy_start_poll(context.bot, chat.id, round_):
+                return
+            await _safe_reply(message, "البول مش عارف ينزل دلوقتي، فهصوّت بالأزرار.")
+        else:
+            await _safe_reply(
+                message,
+                f"اللاعبين أكتر من {SPY_POLL_MAX_OPTIONS}، فالتصويت هيبقى بالأزرار.",
+            )
     try:
         sent = await message.reply_text(spy_vote_text(round_), reply_markup=spy_vote_keyboard(round_))
     except TelegramError as exc:
@@ -1881,6 +2314,49 @@ async def cmd_vote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     round_.vote_id = getattr(sent, "message_id", None)
     if round_.vote_id:
         round_.message_ids.add(round_.vote_id)
+
+
+async def cmd_next(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Walk the questioning order one pair at a time. Never needed for the round to work."""
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if chat is None or message is None or user is None:
+        return
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await _safe_reply(message, f"اللعبة دي للجروبات، ومحتاجة {SPY_MIN_PLAYERS} لاعبين على الأقل.")
+        return
+    round_ = spy_get(chat.id)
+    if round_ is None:
+        await _safe_reply(message, "مفيش جولة شغالة. اكتب /spy ونبدأ.")
+        return
+    if round_.finished:
+        await _safe_reply(message, "الجولة دي خلصت. اكتبوا /spy لجولة جديدة.")
+        return
+    if not round_.locked:
+        await _safe_reply(message, "الجولة لسه ما بدأتش. البادي يضغط \"يلا نبدأ\" الأول.")
+        return
+    if user.id not in round_.players:
+        await _safe_reply(message, "اللي في الجولة بس هما اللي ينقلوا الدور.")
+        return
+    if not round_.order:
+        await _safe_reply(message, "مفيش ترتيب في الجولة دي. اسألوا بعض براحتكم وبعدها اكتبوا /vote.")
+        return
+    if round_.order_index >= len(round_.order):
+        await _safe_reply(message, "الدور خلص، الجولة جاهزة. اكتبوا /vote وصوّتوا.")
+        return
+    line = spy_order_line(round_)
+    round_.order_index += 1
+    if round_.order_index >= len(round_.order):
+        line += "\nده آخر دور. بعد السؤال اكتبوا /vote."
+    try:
+        sent = await message.reply_text(line)
+    except TelegramError as exc:
+        log.warning("spy: could not post the next turn: %s", exc)
+        return
+    message_id = getattr(sent, "message_id", None)
+    if message_id:
+        round_.message_ids.add(message_id)
 
 
 async def cmd_reveal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1893,14 +2369,26 @@ async def cmd_reveal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if round_ is None:
         await _safe_reply(message, "مفيش جولة شغالة. اكتب /spy ونبدأ.")
         return
+    if round_.finished:
+        await _safe_reply(message, "الجولة دي خلصت خلاص. اكتبوا /spy لجولة جديدة.")
+        return
     if not round_.locked:
         await _safe_reply(message, "الجولة لسه ما بدأتش، مفيش حاجة أكشفها.")
         return
     if user.id != round_.host_id:
         await _safe_reply(message, "البادي بس هو اللي يقفل الجولة ويكشف الجاسوس.")
         return
-    await _safe_reply(message, spy_result_text(round_))
-    spy_clear(chat.id)
+    if round_.poll_id and round_.poll_message_id:
+        try:
+            await context.bot.stop_poll(chat_id=chat.id, message_id=round_.poll_message_id)
+        except Exception as exc:  # noqa: BLE001 - closing the poll is cosmetic
+            log.info("spy: could not close the poll: %s", exc)
+    if round_.poll_id:
+        _spy_polls.pop(round_.poll_id, None)     # the poll is closed, late answers stop counting
+    awarded = spy_score_round(round_)
+    await _safe_reply(message, spy_result_text(round_, awarded))
+    round_.finished = True
+    await spy_post_guess(context.bot, chat.id, round_)
 
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1949,6 +2437,9 @@ async def post_init(app: Application) -> None:
                 ("reveal", "اكشف الجاسوس (للبادي)"),
                 ("stop", "الغي جولة الجاسوس (للبادي)"),
                 ("word", "كلمتك في مين الجاسوس"),
+                ("next", "الدور على مين يسأل مين"),
+                ("top", "ترتيب النقط في الجروب"),
+                ("me", "نقطك انت"),
             ]
         )
     except TelegramError as exc:
@@ -1974,7 +2465,11 @@ def build_application() -> Application:
     app.add_handler(CommandHandler(["reveal"], cmd_reveal))
     app.add_handler(CommandHandler(["stop"], cmd_stop))
     app.add_handler(CommandHandler(["word", "kalimti"], cmd_word))
+    app.add_handler(CommandHandler(["next"], cmd_next))
+    app.add_handler(CommandHandler(["top"], cmd_top))
+    app.add_handler(CommandHandler(["me"], cmd_me))
     app.add_handler(CallbackQueryHandler(on_spy_callback, pattern=r"^spy:"))
+    app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
