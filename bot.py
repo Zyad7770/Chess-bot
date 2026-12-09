@@ -30,6 +30,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -76,6 +77,8 @@ except ModuleNotFoundError:  # pragma: no cover - only on a broken install
 
 try:
     import chess
+    import chess.pgn
+    import chess.engine
     import httpx
 except ModuleNotFoundError:  # pragma: no cover - only on a broken install
     sys.stderr.write(
@@ -185,6 +188,9 @@ try:
 except ValueError:
     ENGINE_DEPTH = 12
 ENGINE_TIMEOUT = 20.0
+# Local Stockfish binary is required for full PGN move-by-move analysis.
+STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "").strip() or shutil.which("stockfish") or ""
+PGN_ANALYSIS_DEPTH = max(8, min(20, int(os.environ.get("PGN_ANALYSIS_DEPTH", "12"))))
 
 # ---- reactions and stickers (the owner's own sticker pack) ----
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1385,6 +1391,7 @@ def help_text(mention: str) -> str:
         "/reset — أنسى الكلام اللي فات وأبدأ معاك من جديد\n\n"
         "الشطرنج:\n"
         "/chess — نبدأ جيم، انت الأبيض وأنا الأسود\n"
+        "/analyze — ابعت ملف PGN لتحليل المباراة بـ Stockfish\n"
         "/board — اللوحة الحالية\n"
         "/resign — تسيب الجيم\n"
         "وانت بتلعب مش محتاج تناديني: ابعت النقلة لوحدها زي e4 أو Nf3.\n\n"
@@ -1514,6 +1521,122 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
         except TelegramError as exc:
             log.warning("Could not greet chat %s: %s", update.effective_chat.id, exc)
+
+
+async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Explain how to submit a PGN file for Stockfish analysis."""
+    message = update.effective_message
+    if message:
+        await _safe_reply(
+            message,
+            "♟️ ابعت ملف المباراة بصيغة PGN هنا، وأنا هحلله نقلة نقلة باستخدام Stockfish.\n"
+            "هطلعلك الأخطاء والهفوات وأفضل النقلات، ولو ظهرت نقلة مميزة هقولك: «زياد مبسوط بيك ❤️»."
+        )
+
+
+async def on_pgn_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Download and analyse an uploaded PGN using a local Stockfish binary."""
+    message = update.effective_message
+    if message is None or message.document is None or message.from_user is None:
+        return
+    doc = message.document
+    filename = (doc.file_name or "").lower()
+    if not filename.endswith((".pgn", ".txt")):
+        return
+    if doc.file_size and doc.file_size > 2_000_000:
+        await _safe_reply(message, "حجم ملف PGN كبير. ابعت ملف أصغر من 2 ميجابايت.")
+        return
+    if not STOCKFISH_PATH:
+        await _safe_reply(
+            message,
+            "استلمت ملف المباراة ❤️ لكن تحليل النقلات محتاج ملف Stockfish التنفيذي على السيرفر.\n"
+            "ضيف متغير STOCKFISH_PATH بمسار المحرك، أو ثبّت Stockfish وخليه متاحًا باسم stockfish، وبعدها ابعت الملف تاني.\n"
+            "ملحوظة: خدمات المحرك البعيدة المستخدمة في لعب البوت بتجيب أفضل نقلة فقط، ومش كفاية لتحليل PGN كامل وتصنيف النقلات."
+        )
+        return
+    status = await _safe_reply(message, "♟️ استلمت المباراة! بفك ملف النقلات وبحلله بـ Stockfish... استنى شوية.")
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        raw = await tg_file.download_as_bytearray()
+        text_data = bytes(raw).decode("utf-8-sig", errors="replace")
+        pgn_io = io.StringIO(text_data)
+        games = []
+        while len(games) < 3:
+            game = chess.pgn.read_game(pgn_io)
+            if game is None:
+                break
+            games.append(game)
+        if not games:
+            await _safe_reply(message, "مش قادر أقرأ الملف. اتأكد إنه PGN صحيح وفيه نقلات المباراة.")
+            return
+        reports = []
+        for game_index, game in enumerate(games, 1):
+            board = game.board()
+            try:
+                engine = await asyncio.to_thread(chess.engine.SimpleEngine.popen_uci, STOCKFISH_PATH)
+            except Exception as exc:
+                log.warning("Could not start local Stockfish: %s", exc)
+                await _safe_reply(message, "مش قادر أشغّل Stockfish. راجع قيمة STOCKFISH_PATH وتأكد إن المحرك متثبت على السيرفر.")
+                return
+            brilliant = great = mistakes = blunders = inaccuracies = 0
+            notable = []
+            try:
+                for ply, move in enumerate(game.mainline_moves(), 1):
+                    if board.is_game_over():
+                        break
+                    mover = "الأبيض" if board.turn == chess.WHITE else "الأسود"
+                    san = board.san(move)
+                    before = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
+                    before_score = before["score"].pov(board.turn).score(mate_score=100000)
+                    board.push(move)
+                    after = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
+                    after_score = after["score"].pov(not board.turn).score(mate_score=100000)
+                    loss = max(0, before_score - after_score)
+                    # Approximate labels from centipawn loss; "Brilliant" is a heuristic,
+                    # not Chess.com's proprietary classification.
+                    is_best = before.get("pv") and before["pv"][0] == move
+                    if loss <= 15 and is_best and before_score < 500 and after_score - before_score >= 20:
+                        brilliant += 1
+                        notable.append(f"✨ {mover} — {san}: نقلة مميزة جدًا!\nزياد مبسوط بيك ❤️")
+                    elif loss <= 25:
+                        if is_best:
+                            great += 1
+                    elif loss <= 60:
+                        inaccuracies += 1
+                        notable.append(f"🟡 {mover} — {san}: غير دقيقة (خسارة تقريبًا {loss/100:.2f} بيدق).")
+                    elif loss <= 120:
+                        mistakes += 1
+                        best = before.get("pv", [])
+                        best_san = board.copy(stack=False)
+                        # Rebuild the pre-move position to render the engine's best move.
+                        pre = board.copy(stack=False)
+                        pre.pop()
+                        suggestion = pre.san(best[0]) if best else "غير متاح"
+                        notable.append(f"🟠 {mover} — {san}: خطأ. الأفضل كان {suggestion}.")
+                    else:
+                        blunders += 1
+                        best = before.get("pv", [])
+                        pre = board.copy(stack=False)
+                        pre.pop()
+                        suggestion = pre.san(best[0]) if best else "غير متاح"
+                        notable.append(f"🔴 {mover} — {san}: غلطة كبيرة! الأفضل كان {suggestion}.")
+            finally:
+                await asyncio.to_thread(engine.quit)
+            headers = game.headers
+            title = f"المباراة {game_index}: {headers.get('White','الأبيض')} × {headers.get('Black','الأسود')}"
+            reports.append(
+                f"♟️ <b>{escape(title)}</b>\n"
+                f"✨ نقلات مميزة: {brilliant} | ⭐ نقلات جيدة: {great}\n"
+                f"🟡 غير دقيقة: {inaccuracies} | 🟠 أخطاء: {mistakes} | 🔴 هفوات: {blunders}\n"
+                + ("\n".join(notable[:12]) if notable else "\nأداء ثابت، مفيش نقلات بارزة في حدود عمق التحليل.")
+            )
+        report = "\n\n".join(reports)
+        # Telegram message limit safety: split into chunks.
+        for start in range(0, len(report), 3800):
+            await message.reply_text(report[start:start+3800], parse_mode="HTML")
+    except Exception as exc:
+        log.exception("PGN analysis failed")
+        await _safe_reply(message, f"حصلت مشكلة أثناء تحليل الملف: {escape(str(exc)[:250])}")
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3632,6 +3755,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler(["start"], cmd_start))
     app.add_handler(CommandHandler(["help"], cmd_help))
     app.add_handler(CommandHandler(["games"], cmd_games))
+    app.add_handler(CommandHandler(["analyze", "pgn"], cmd_analyze))
     app.add_handler(CommandHandler(["reset"], cmd_reset))
     app.add_handler(CommandHandler(["chess", "newgame"], cmd_chess))
     app.add_handler(CommandHandler(["board"], cmd_board))
@@ -3655,6 +3779,7 @@ def build_application() -> Application:
     app.add_handler(CallbackQueryHandler(on_games_callback, pattern=r"^games:"))
     app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_pgn_document))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     app.add_error_handler(on_error)
