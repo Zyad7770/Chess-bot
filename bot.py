@@ -144,6 +144,26 @@ RATE_LIMIT_WINDOW = 60.0        # ... per this many seconds
 DUPLICATE_WINDOW = 20.0         # identical message inside this window is ignored
 ERROR_NOTICE_WINDOW = 300.0     # at most one "something broke" line per 5 min per chat
 REQUEST_TIMEOUT = 45.0          # seconds per Gemini call
+MODEL_ATTEMPTS = 2              # tries per model: the first call plus one retry
+RETRY_BACKOFF_SECONDS = 1.5     # grows a little on each retry, per model
+MAX_MODEL_TRIES = 6             # hard cap on Gemini calls for one reply, all models together
+TRANSIENT_STATUSES = (429, 500, 502, 503, 504)
+# 400/401/403 are a bad request or a bad key: retrying only burns quota.
+DEGRADED_REPLY = "مش عارف أرد على ده دلوقتي، جرب كمان شوية"
+# Safety thresholds, most permissive first. Group teasing and slang trip the
+# defaults, so the bot asks for the loosest level and steps down if a model
+# refuses it (some models reject BLOCK_NONE and only accept OFF).
+SAFETY_CATEGORIES = (
+    genai_types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+    genai_types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+    genai_types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+    genai_types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+)
+SAFETY_THRESHOLDS = (
+    genai_types.HarmBlockThreshold.BLOCK_NONE,
+    genai_types.HarmBlockThreshold.OFF,
+)
+_safety_state = {"index": 0, "confirmed": False}
 MAX_CONCURRENT_UPDATES = 8      # PTB workers; Gemini calls are additionally capped
 MAX_CONCURRENT_GEMINI = 3
 MAX_OUTPUT_TOKENS = 2048      # headroom: thinking tokens count against this cap
@@ -360,6 +380,19 @@ def build_contents(state: ChatState) -> List["genai_types.Content"]:
 _thinking_blocked: set = set()
 
 
+def current_safety_threshold():
+    return SAFETY_THRESHOLDS[min(_safety_state["index"], len(SAFETY_THRESHOLDS) - 1)]
+
+
+def next_safety_threshold():
+    """Step down one level. None when there is nothing looser left to try."""
+    if _safety_state["index"] + 1 >= len(SAFETY_THRESHOLDS):
+        return None
+    _safety_state["index"] += 1
+    _safety_state["confirmed"] = False
+    return current_safety_threshold()
+
+
 def make_config(
     model: str, use_thinking: bool, extra_system: str = ""
 ) -> "genai_types.GenerateContentConfig":
@@ -368,9 +401,19 @@ def make_config(
         "temperature": 0.9,
         "top_p": 0.95,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "safety_settings": [
+            genai_types.SafetySetting(category=category, threshold=current_safety_threshold())
+            for category in SAFETY_CATEGORIES
+        ],
     }
     if use_thinking and model not in _thinking_blocked:
         options["thinking_config"] = genai_types.ThinkingConfig(thinking_level=THINKING_LEVEL)
+    try:
+        # This bot calls no tools, so automatic function calling can only add
+        # empty turns. Turn it off when the SDK supports it.
+        options["automatic_function_calling"] = genai_types.AutomaticFunctionCallingConfig(disable=True)
+    except Exception as exc:  # noqa: BLE001 - older SDK without AFC config
+        log.info("automatic function calling config unavailable: %s", _short_error(exc))
     return genai_types.GenerateContentConfig(**options)
 
 
@@ -382,48 +425,249 @@ def _looks_like_config_error(exc: BaseException) -> bool:
     return "thinking" in text or "invalid_argument" in text or "invalid argument" in text
 
 
-async def generate_reply(contents: List["genai_types.Content"], extra_system: str = "") -> str:
-    client = gemini_client()
+class ModelUnavailable(RuntimeError):
+    """No Gemini model answered. Carries the last provider error for the log."""
+
+
+_quota_state = {"exhausted": False, "kind": ""}
+
+
+def _status_of(exc: BaseException) -> Optional[int]:
+    """The HTTP status a provider error carries, if any."""
+    for attr in ("code", "status_code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    match = re.search(r"\b(429|4\d\d|5\d\d)\b", str(exc))
+    return int(match.group(1)) if match else None
+
+
+def _short_error(exc: BaseException, limit: int = 180) -> str:
+    """One line for the log. Never echoes an API key."""
+    text = " ".join(str(exc).split())
+    text = re.sub(r"AIza[0-9A-Za-z_\-]{8,}", "AIza-REDACTED", text)
+    text = re.sub(r"\b(api[_ ]?key|token)\s*[=:]\s*\S+", r"\1=REDACTED", text, flags=re.IGNORECASE)
+    return text[:limit]
+
+
+def _error_kind(exc: BaseException) -> str:
+    """transient | auth | bad_request | unknown - decides retry vs next model vs stop."""
+    status = _status_of(exc)
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "timeout" in type(exc).__name__.lower():
+        return "transient"
+    if status in TRANSIENT_STATUSES:
+        return "transient"
+    if status in (401, 403):
+        return "auth"
+    if status == 400:
+        return "bad_request"
+    text = str(exc).lower()
+    if any(word in text for word in ("timeout", "timed out", "unavailable", "temporarily",
+                                     "connection", "deadline", "reset by peer", "overloaded")):
+        return "transient"
+    if any(word in text for word in ("api key", "unauthenticated", "permission denied")):
+        return "auth"
+    return "unknown"
+
+
+def _quota_kind(exc: BaseException) -> str:
+    """Which quota the provider names, when it names one."""
+    text = str(exc)
+    match = re.search(r"quota metric '([^']+)'", text) or re.search(
+        r"quota exceeded for ([^\n\.]+)", text, flags=re.IGNORECASE
+    )
+    if match:
+        return match.group(1).strip()[:120]
+    low = text.lower()
+    if "per day" in low or "daily" in low:
+        return "per day"
+    if "per minute" in low or "per min" in low:
+        return "per minute"
+    return "unnamed"
+
+
+def _note_quota(exc: BaseException) -> None:
+    """Log an exhausted quota once, then stay quiet until it recovers."""
+    if _quota_state["exhausted"]:
+        return
+    kind = _quota_kind(exc)
+    _quota_state["exhausted"] = True
+    _quota_state["kind"] = kind
+    log.warning("gemini quota exhausted kind=%s status=429 err=%s", kind, _short_error(exc))
+
+
+def _note_recovered() -> None:
+    if _quota_state["exhausted"]:
+        _quota_state["exhausted"] = False
+        kind = _quota_state["kind"]
+        _quota_state["kind"] = ""
+        log.info("gemini quota recovered kind=%s; answering again", kind)
+
+
+def _response_text(response) -> str:
+    try:
+        return (response.text or "").strip()
+    except Exception:  # noqa: BLE001 - blocked or empty candidate
+        return ""
+
+
+async def _call_model(client, model: str, use_thinking: bool, contents, extra_system: str):
+    config = make_config(model, use_thinking, extra_system)
+    async with _gemini_slots:
+        return await asyncio.wait_for(
+            client.aio.models.generate_content(model=model, contents=contents, config=config),
+            timeout=REQUEST_TIMEOUT,
+        )
+
+
+async def _attempt_model(client, model: str, contents, extra_system: str, budget: List[int]):
+    """One model, up to MODEL_ATTEMPTS tries. Returns (outcome, text, error).
+
+    outcome: ok | next_model | abort. budget is a one-item list: the calls left
+    across every model for this reply.
+    """
+    use_thinking = model not in _thinking_blocked
     last_error: Optional[BaseException] = None
-    for model in model_candidates():
-        for use_thinking in (True, False):
-            config = make_config(model, use_thinking, extra_system)
+    for attempt in range(1, MODEL_ATTEMPTS + 1):
+        while True:
+            if budget[0] <= 0:
+                return ("next_model", "", last_error)
+            budget[0] -= 1
             try:
-                async with _gemini_slots:
-                    response = await asyncio.wait_for(
-                        client.aio.models.generate_content(model=model, contents=contents, config=config),
-                        timeout=REQUEST_TIMEOUT,
-                    )
-            except Exception as exc:  # noqa: BLE001 - classified below
+                response = await _call_model(client, model, use_thinking, contents, extra_system)
+            except Exception as exc:  # noqa: BLE001 - classified just below
                 last_error = exc
                 # A rejected thinking_level must be retried on the same model first:
-                # those errors also mention "model", so they would look like a dead model.
+                # those errors mention "model" too, so they would look like a dead model.
                 if use_thinking and _looks_like_config_error(exc):
                     log.warning(
                         "thinking_level=%s rejected by %s (%s); retrying that model without it",
                         THINKING_LEVEL,
                         model,
-                        exc,
+                        _short_error(exc),
                     )
                     _thinking_blocked.add(model)
+                    use_thinking = False
                     continue
-                if _looks_like_model_error(exc):
-                    log.warning("Model %s is not usable here (%s); trying the next one", model, exc)
-                    break
-                raise
-            try:
-                text = (response.text or "").strip()
-            except Exception:  # noqa: BLE001 - blocked or empty candidate
-                text = ""
+                kind = _error_kind(exc)
+                status = _status_of(exc)
+                log.warning(
+                    "gemini fail model=%s attempt=%d status=%s kind=%s err=%s",
+                    model,
+                    attempt,
+                    status if status is not None else "-",
+                    kind,
+                    _short_error(exc),
+                )
+                if kind == "transient":
+                    if status == 429:
+                        _note_quota(exc)
+                    break                      # leave the while: maybe retry this model
+                if _looks_like_safety_error(exc):
+                    looser = next_safety_threshold()
+                    if looser is not None:
+                        log.warning(
+                            "gemini safety threshold rejected model=%s status=400 err=%s; trying threshold=%s",
+                            model,
+                            _short_error(exc),
+                            getattr(looser, "name", looser),
+                        )
+                        continue
+                if kind == "auth":
+                    return ("abort", "", exc)  # a bad key is bad for every model
+                return ("next_model", "", exc)  # dead model, bad request, or unknown
+            text = _response_text(response)
             if not text:
-                last_error = RuntimeError("empty response from Gemini")
-                log.warning("Model %s returned an empty reply", model)
+                detail = _empty_detail(response)
+                last_error = RuntimeError(f"empty response ({detail})")
+                log.warning("gemini empty model=%s attempt=%d %s", model, attempt, detail)
+                # An empty turn is often thinking tokens eating the output budget,
+                # so the first retry drops thinking on the same model.
+                if use_thinking:
+                    _thinking_blocked.add(model)
+                    use_thinking = False
+                    log.info("gemini empty model=%s retrying without thinking", model)
+                    continue
                 break
+            return ("ok", text, None)
+        if attempt < MODEL_ATTEMPTS:
+            delay = RETRY_BACKOFF_SECONDS * attempt
+            log.info("gemini retry model=%s in %.1fs (attempt %d of %d)",
+                     model, delay, attempt + 1, MODEL_ATTEMPTS)
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                raise
+    return ("next_model", "", last_error)
+
+
+def _looks_like_safety_error(exc: BaseException) -> bool:
+    """True when the request was rejected because of its safety settings."""
+    if getattr(exc, "code", None) != 400:
+        return False
+    text = str(exc).lower()
+    return "safety" in text or "threshold" in text or "harm_block" in text
+
+
+def _empty_detail(response) -> str:
+    """One line saying why a reply had no text: finish reason, block reason."""
+    bits: List[str] = []
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            first = candidates[0]
+            finish = getattr(first, "finish_reason", None)
+            bits.append(f"finish={getattr(finish, 'name', finish) or '-'}")
+            message = getattr(first, "finish_message", None)
+            if message:
+                bits.append(f"msg={' '.join(str(message).split())[:80]}")
+            ratings = getattr(first, "safety_ratings", None) or []
+            blocked = [
+                f"{getattr(r, 'category', '?')}:{getattr(r, 'probability', '?')}"
+                for r in ratings
+                if getattr(r, "blocked", False)
+            ]
+            if blocked:
+                bits.append("blocked=" + ",".join(blocked))
+        feedback = getattr(response, "prompt_feedback", None)
+        if feedback is not None:
+            reason = getattr(feedback, "block_reason", None)
+            if reason:
+                bits.append(f"prompt_block={getattr(reason, 'name', reason)}")
+            prompt_message = getattr(feedback, "block_reason_message", None)
+            if prompt_message:
+                bits.append(f"prompt_msg={' '.join(str(prompt_message).split())[:80]}")
+    except Exception:  # noqa: BLE001 - diagnostics must never break a reply
+        pass
+    return " ".join(bits) or "no-detail"
+
+
+async def generate_reply(contents: List["genai_types.Content"], extra_system: str = "") -> str:
+    client = gemini_client()
+    last_error: Optional[BaseException] = None
+    budget = [MAX_MODEL_TRIES]
+    for model in model_candidates():
+        if budget[0] <= 0:
+            log.warning("gemini stopped after %d calls without an answer", MAX_MODEL_TRIES)
+            break
+        outcome, text, error = await _attempt_model(client, model, contents, extra_system, budget)
+        if outcome == "ok":
+            if not _safety_state["confirmed"]:
+                _safety_state["confirmed"] = True
+                log.info("gemini safety threshold accepted: %s",
+                         getattr(current_safety_threshold(), "name", current_safety_threshold()))
             if model != _current_model["name"]:
                 log.info("Switched to Gemini model %s", model)
                 _current_model["name"] = model
+            _note_recovered()
             return text
-    raise RuntimeError(f"no Gemini model answered: {last_error}")
+        last_error = error or last_error
+        if outcome == "abort":
+            break
+        log.warning("gemini next model after %s", model)
+    raise ModelUnavailable(f"no Gemini model answered: {_short_error(last_error) if last_error else 'unknown'}")
 
 
 # --------------------------------------------------------------------------- #
@@ -1089,11 +1333,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     try:
         reply = await generate_reply(build_contents(state), extra_system)
     except Exception as exc:  # noqa: BLE001 - never let one message kill the bot
-        log.exception("chat %s: Gemini call failed: %s", chat.id, exc)
+        log.warning("chat %s: no model answered (%s)", chat.id, _short_error(exc))
         if now - state.last_notice_at > ERROR_NOTICE_WINDOW:
             state.last_notice_at = now
             try:
-                await message.reply_text("معلش، مخي وقع شوية دلوقتي. جرب تاني بعد دقيقة.")
+                await message.reply_text(DEGRADED_REPLY)
             except TelegramError:
                 pass
         return
@@ -1134,6 +1378,22 @@ SPY_WORDS: Dict[str, Tuple[str, ...]] = {
     "حاجات في البيت": ("تليفزيون", "تلاجة", "مروحة", "غسالة", "كنب", "سجادة", "مفتاح"),
     "رياضة": ("كورة", "جيم", "سباحة", "بيسكول", "شطرنج", "جري"),
     "مناسبات": ("فرح", "خطوبة", "سبوع", "عيد ميلاد", "لمة", "رحلة"),
+    "عربيات": (
+        "لادا", "فيات ١٢٨", "هيونداي", "تويوتا", "مرسيدس",
+        "بي إم دبليو", "سكودا", "نيسان", "شيفروليه", "كيا",
+    ),
+    "كرتون": (
+        "توم وجيري", "ميكي ماوس", "بكار", "بوجي وطمطم", "عدنان ولينا",
+        "سبونج بوب", "سندباد", "الأسد الملك", "ماشا والدب", "علاء الدين",
+    ),
+    "أفلام": (
+        "الكيت كات", "إسماعيلية رايح جاي", "صعيدي في الجامعة الأمريكية", "الناظر",
+        "بخيت وعديلة", "شمس الزناتي", "تايتانيك", "هاري بوتر", "سبايدرمان", "جوراسيك بارك",
+    ),
+    "حيوانات": ("أسد", "فيل", "قطة", "كلب", "تمساح", "زرافة", "حصان", "قرد"),
+    "ماركات": (
+        "بيبسي", "كوكاكولا", "شيبسي", "نوتيلا", "نسكافيه", "آيفون", "سامسونج", "نايكي",
+    ),
 }
 
 
@@ -1154,7 +1414,8 @@ class SpyRound:
         self.vote_id: Optional[int] = None
         self.created_at = created_at
         self.timeout_task: Optional[object] = None
-        self.message_ids: set = set()     # the bot's own game messages, so chat never answers them
+        self.message_ids: set = set()
+        self.announced = False            # the category message went out     # the bot's own game messages, so chat never answers them
 
 
 _spy_rounds: Dict[int, SpyRound] = {}
@@ -1262,6 +1523,9 @@ async def spy_send_word(context, message, user, chat) -> None:
     if user.id not in round_.players:
         await _safe_reply(message, "انت مش في الجولة دي.")
         return
+    if not round_.announced:
+        await _safe_reply(message, "استنى ثانية، لسه بنقول الفئة. جرّب تاني بعد لحظة.")
+        return
     body = spy_word_for(round_, user.id)
     if chat.type == ChatType.PRIVATE:
         await _safe_reply(message, body)
@@ -1287,6 +1551,20 @@ async def cmd_word(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if chat is None or message is None or user is None:
         return
     await spy_send_word(context, message, user, chat)
+
+
+_spy_last_category: "OrderedDict[int, str]" = OrderedDict()
+
+
+def spy_pick_category(chat_id: int) -> str:
+    """A category for this chat, never the same one twice in a row."""
+    options = [name for name in SPY_WORDS if name != _spy_last_category.get(chat_id)]
+    category = random.choice(options or list(SPY_WORDS))
+    _spy_last_category[chat_id] = category
+    _spy_last_category.move_to_end(chat_id)
+    while len(_spy_last_category) > MAX_TRACKED_CHATS:
+        _spy_last_category.popitem(last=False)
+    return category
 
 
 def spy_lobby_text(round_: SpyRound) -> str:
@@ -1478,14 +1756,13 @@ async def _spy_start(query, round_: SpyRound, user, bot) -> None:
             alert=True,
         )
         return
-    category = random.choice(list(SPY_WORDS.keys()))
+    category = spy_pick_category(round_.chat_id)
     round_.category = category
     round_.word = random.choice(SPY_WORDS[category])
     round_.spy_id = random.choice(list(round_.players.keys()))
     round_.locked = True
     round_.votes.clear()
     await spy_answer(query, "يلا بينا 🕵️")
-    await spy_edit(query, spy_lobby_text(round_), spy_lobby_keyboard(round_))
     # A brand new message at the bottom of the chat, with the button on it: editing
     # the old lobby can fail or get scrolled away, so this is the one people see.
     try:
@@ -1500,8 +1777,10 @@ async def _spy_start(query, round_: SpyRound, user, bot) -> None:
         message_id = getattr(sent, "message_id", None)
         if message_id:
             round_.message_ids.add(message_id)
+        round_.announced = True
     except Exception as exc:  # noqa: BLE001 - the round is already live
         log.warning("spy: could not post the category and word button: %s", exc)
+    await spy_edit(query, spy_lobby_text(round_), spy_lobby_keyboard(round_))
 
 
 async def _spy_word(query, round_: SpyRound, user) -> None:
@@ -1510,6 +1789,9 @@ async def _spy_word(query, round_: SpyRound, user) -> None:
         return
     if user.id not in round_.players:
         await spy_answer(query, "انت مش في الجولة دي.", alert=True)
+        return
+    if not round_.announced:
+        await spy_answer(query, "استنى ثانية، لسه بنقول الفئة.")
         return
     if user.id == round_.spy_id:
         await spy_answer(query, SPY_SPY_WORD, alert=True)
