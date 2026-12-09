@@ -1378,7 +1378,9 @@ def help_text(mention: str) -> str:
         f"• اكتب {mention} في رسالتك، في الأول أو في النص\n"
         "• أو اعمل رد (reply) على أي رسالة مني\n"
         "• أو ابعت أمر زي /start أو /help\n\n"
-        "أوامر:\n"
+        "أوامر مختصرة:\n"
+        "/games — قائمة الألعاب\n"
+        "/top — ترتيب النقاط\n"
         "/help — الرسالة دي\n"
         "/reset — أنسى الكلام اللي فات وأبدأ معاك من جديد\n\n"
         "الشطرنج:\n"
@@ -2593,9 +2595,11 @@ def spy_vote_keyboard(round_: SpyRound) -> "InlineKeyboardMarkup":
 # --------------------------------------------------------------------------- #
 REVERSE_WORDS = [
     "مدرسة", "كمبيوتر", "مكتبة", "طائرة", "مستشفى", "برتقال", "شطرنج",
-    "نافذة", "مفتاح", "سيارة", "حديقة", "تليفون", "قمر", "مغامرة",
-    "elephant", "computer", "football", "mountain", "library", "triangle",
-    "beautiful", "keyboard", "chocolate", "universe", "adventure", "language",
+    "نافذة", "مفتاح", "سيارة", "حديقة", "هاتف", "قمر", "مغامرة",
+    "معلومات", "جغرافيا", "رياضيات", "موسيقى", "مطرقة", "مصباح",
+    "مروحة", "حاسوب", "طبيعة", "محيط", "جزيرة", "صحراء", "منطاد",
+    "فراشة", "سلحفاة", "ديناصور", "مظلة", "مستقبل", "صداقة", "بطارية",
+    "تلفاز", "قطار", "سفينة", "مطار", "جامعة", "مخبز", "برتقالة",
 ]
 
 class ReverseRound:
@@ -2649,7 +2653,7 @@ async def cmd_reverse(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # --------------------------------------------------------------------------- #
-# Tic-tac-toe: one player vs the bot, played with real inline buttons.
+# Tic-tac-toe: interactive bot mode or player-vs-player group mode.
 # --------------------------------------------------------------------------- #
 _XO_WINS = ((0,1,2),(3,4,5),(6,7,8),(0,3,6),(1,4,7),(2,5,8),(0,4,8),(2,4,6))
 _xo_games: Dict[int, Dict[str, object]] = {}
@@ -2661,7 +2665,6 @@ def xo_winner(board: List[str]) -> Optional[str]:
     return None
 
 def xo_best_move(board: List[str]) -> int:
-    # Win if possible, otherwise block, then take center/corners/sides.
     for mark in ("O", "X"):
         for i, cell in enumerate(board):
             if not cell:
@@ -2673,6 +2676,12 @@ def xo_best_move(board: List[str]) -> int:
             return i
     return 0
 
+def xo_mode_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🤖 العب ضد البوت", callback_data="xo:0:modebot")],
+        [InlineKeyboardButton("👥 العب ضد شخص من الجروب", callback_data="xo:0:modepvp")],
+    ])
+
 def xo_keyboard(chat_id: int, game: Dict[str, object], finished: bool = False) -> InlineKeyboardMarkup:
     board = game["board"]
     rows = []
@@ -2680,86 +2689,168 @@ def xo_keyboard(chat_id: int, game: Dict[str, object], finished: bool = False) -
         row = []
         for c in range(3):
             i = r*3+c
-            label = board[i] or "·"
+            label = board[i] or "　"
             row.append(InlineKeyboardButton(label, callback_data=f"xo:{chat_id}:{i}" if not finished and not board[i] else "xo:noop"))
         rows.append(row)
+    if game.get("mode") == "pvp" and game.get("player2_id") is None:
+        rows.append([InlineKeyboardButton("🙋 انضم للعب", callback_data=f"xo:{chat_id}:join")])
     if finished:
         rows.append([InlineKeyboardButton("🔄 العب مرة تانية", callback_data=f"xo:{chat_id}:new")])
     return InlineKeyboardMarkup(rows)
 
+def xo_caption(game: Dict[str, object]) -> str:
+    if game.get("mode") == "bot":
+        return f"⭕ إكس أو ضد البوت\n{game['player_name']} = X · البوت = O\nدورك!"
+    p2 = game.get("player2_name") or "في انتظار لاعب ينضم"
+    turn_name = game.get("player_name") if game.get("turn") == game.get("player_id") else (game.get("player2_name") or "اللاعب الثاني")
+    return f"⭕ إكس أو بين لاعبين\n❎ X: {game['player_name']}\n🅾️ O: {p2}\nدور: {turn_name}"
+
 async def cmd_xo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat, message, user = update.effective_chat, update.effective_message, update.effective_user
-    if chat is None or message is None or user is None:
+    chat, message = update.effective_chat, update.effective_message
+    if chat is None or message is None:
         return
     if chat.id in _xo_games:
-        await _safe_reply(message, "في لعبة XO شغالة بالفعل. خلصوها أو ابدأوا جولة جديدة بعد ما تنتهي.")
+        await _safe_reply(message, "في لعبة إكس أو شغالة بالفعل في الجروب.")
         return
     if geo_get(chat.id) or spy_get(chat.id) or reverse_get(chat.id):
-        await _safe_reply(message, "خلصوا اللعبة الحالية الأول وبعدها نلعب XO.")
+        await _safe_reply(message, "خلصوا اللعبة الحالية الأول وبعدها نلعب إكس أو.")
         return
     state = get_state(chat.id)
     if state.board is not None and not state.board.is_game_over():
         await _safe_reply(message, "في جيم شطرنج شغال. خلصوه الأول.")
         return
-    game = {"board": [""]*9, "player_id": user.id, "player_name": display_name(user), "finished": False}
+    await message.reply_text("⭕ اختار طريقة اللعب:", reply_markup=xo_mode_keyboard())
+
+async def xo_start(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str) -> None:
+    query = update.callback_query
+    chat = query.message.chat if query and query.message else None
+    user = query.from_user if query else None
+    if chat is None or user is None:
+        return
+    if chat.id in _xo_games:
+        await query.answer("في لعبة شغالة بالفعل.", show_alert=True)
+        return
+    game = {"board": [""]*9, "mode": mode, "player_id": user.id,
+            "player_name": display_name(user), "player2_id": None,
+            "player2_name": None, "turn": user.id, "finished": False}
     _xo_games[chat.id] = game
-    await message.reply_text(f"⭕ **إكس أو ضد البوت!**\n{display_name(user)} = X · البوت = O\nدورك، اختار مربع:", reply_markup=xo_keyboard(chat.id, game), parse_mode="Markdown")
+    await query.answer()
+    await query.edit_message_text(xo_caption(game), reply_markup=xo_keyboard(chat.id, game))
 
 async def on_xo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if query is None:
         return
-    if query.data == "xo:noop":
-        await query.answer()
-        return
+    data = query.data or ""
+    if data == "xo:noop":
+        await query.answer(); return
     try:
-        _, chat_raw, action = query.data.split(":", 2)
+        _, chat_raw, action = data.split(":", 2)
         chat_id = int(chat_raw)
     except (ValueError, AttributeError):
         return
+    if action in ("modebot", "modepvp"):
+        await xo_start(update, context, "bot" if action == "modebot" else "pvp")
+        return
     game = _xo_games.get(chat_id)
     if game is None:
-        await query.answer("الجولة دي انتهت.", show_alert=True)
+        await query.answer("الجولة دي انتهت.", show_alert=True); return
+    uid = query.from_user.id
+    if action == "join":
+        if game.get("mode") != "pvp" or game.get("player2_id") is not None:
+            await query.answer("اللعبة اكتمل عدد لاعبيها بالفعل.", show_alert=True); return
+        if uid == game["player_id"]:
+            await query.answer("مينفعش تلعب ضد نفسك 😄", show_alert=True); return
+        game["player2_id"] = uid
+        game["player2_name"] = display_name(query.from_user)
+        game["turn"] = game["player_id"]
+        await query.answer("انضميت للعبة! X يبدأ.")
+        await query.edit_message_text(xo_caption(game), reply_markup=xo_keyboard(chat_id, game))
         return
-    if query.from_user.id != game["player_id"]:
-        await query.answer("اللعبة دي بدأها لاعب تاني.", show_alert=True)
-        return
+    if game.get("mode") == "bot":
+        if uid != game["player_id"]:
+            await query.answer("اللعبة دي بدأها لاعب تاني.", show_alert=True); return
+    else:
+        if game.get("player2_id") is None:
+            await query.answer("مستني لاعب تاني ينضم الأول.", show_alert=True); return
+        if uid != game.get("turn"):
+            await query.answer("استنى دورك.", show_alert=True); return
     await query.answer()
     if action == "new":
         game["board"] = [""]*9; game["finished"] = False
-        await query.edit_message_text(f"⭕ **جولة جديدة!**\n{game['player_name']} = X · البوت = O\nدورك:", reply_markup=xo_keyboard(chat_id, game), parse_mode="Markdown")
+        game["turn"] = game["player_id"]
+        await query.edit_message_text(xo_caption(game), reply_markup=xo_keyboard(chat_id, game))
         return
     if game["finished"]:
         return
-    try:
-        pos = int(action)
-    except ValueError:
-        return
+    try: pos = int(action)
+    except ValueError: return
     board = game["board"]
-    if not 0 <= pos < 9 or board[pos]:
-        return
-    board[pos] = "X"
-    result = xo_winner(board)
-    if result is None and all(board):
-        game["finished"] = True
-        await query.edit_message_text("🤝 تعادل! دوس العب مرة تانية لو عايز تعيد.", reply_markup=xo_keyboard(chat_id, game, True))
-        return
-    if result is None:
-        board[xo_best_move(board)] = "O"
+    if not 0 <= pos < 9 or board[pos]: return
+    if game.get("mode") == "bot":
+        board[pos] = "X"
         result = xo_winner(board)
-    if result == "X":
-        game["finished"] = True
-        total = score_award(chat_id, "xo", query.from_user.id, game["player_name"], 1)
-        caption = f"🏆 كسبت البوت! +1 نقطة. رصيدك في XO: {total}"
-    elif result == "O":
-        game["finished"] = True
-        caption = "🤖 البوت كسب الجولة! جرب تاني."
-    elif all(board):
-        game["finished"] = True
-        caption = "🤝 تعادل!"
+        if result is None and not all(board):
+            board[xo_best_move(board)] = "O"
+            result = xo_winner(board)
+        winner_id = query.from_user.id if result == "X" else None
+        winner_name = game["player_name"] if result == "X" else "البوت"
     else:
-        caption = "دورك يا بطل! X ليك و O للبوت."
+        mark = "X" if uid == game["player_id"] else "O"
+        board[pos] = mark
+        result = xo_winner(board)
+        winner_id = uid if result else None
+        winner_name = display_name(query.from_user) if result else ""
+        if result is None:
+            game["turn"] = game["player2_id"] if uid == game["player_id"] else game["player_id"]
+    if result or all(board):
+        game["finished"] = True
+        if result and winner_id:
+            total = score_award(chat_id, "xo", winner_id, winner_name, 1)
+            caption = f"🏆 {winner_name} كسب! +1 نقطة. رصيد اللاعب في XO: {total}"
+        elif result == "O" and game.get("mode") == "bot":
+            caption = "🤖 البوت كسب الجولة! جرب تاني."
+        else:
+            caption = "🤝 تعادل!"
+    else:
+        caption = xo_caption(game)
     await query.edit_message_text(caption, reply_markup=xo_keyboard(chat_id, game, bool(game["finished"])))
+
+
+# --------------------------------------------------------------------------- #
+# Compact interactive games menu.
+# --------------------------------------------------------------------------- #
+def games_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("♟️ الشطرنج", callback_data="games:chess"), InlineKeyboardButton("🕵️ الجاسوس", callback_data="games:spy")],
+        [InlineKeyboardButton("🌍 الجغرافيا", callback_data="games:geo"), InlineKeyboardButton("🔤 الكلمة المعكوسة", callback_data="games:reverse")],
+        [InlineKeyboardButton("⭕ إكس أو", callback_data="games:xo"), InlineKeyboardButton("🏆 سجل النقاط", callback_data="games:top")],
+    ])
+
+async def cmd_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message:
+        await message.reply_text("🎮 اختار اللعبة:", reply_markup=games_menu_keyboard())
+
+async def on_games_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    action = (query.data or "").split(":", 1)[-1]
+    await query.answer()
+    if action == "geo":
+        await query.message.reply_text("🌍 اختار تحدي الجغرافيا:", reply_markup=geo_menu_keyboard())
+    elif action == "reverse":
+        if not await reverse_start_round(context.bot, query.message.chat_id):
+            await query.message.reply_text("في لعبة تانية شغالة في الجروب، خلصوها الأول.")
+    elif action == "xo":
+        await query.message.reply_text("⭕ اختار طريقة اللعب:", reply_markup=xo_mode_keyboard())
+    elif action == "top":
+        await query.message.reply_text(spy_top_text(query.message.chat_id))
+    elif action == "chess":
+        await cmd_chess(update, context)
+    elif action == "spy":
+        await cmd_spy(update, context)
 
 def spy_board(chat_id: int) -> Dict[str, object]:
     """One board per chat, with a column per game so /me can split them."""
@@ -3519,29 +3610,13 @@ async def post_init(app: Application) -> None:
         ",".join(FALLBACK_MODELS) or "-",
     )
     try:
-        await app.bot.set_my_commands(
-            [
-                ("start", "ابدأ الكلام مع البوت"),
-                ("help", "إزاي تناديني وإيه الأوامر"),
-                ("reset", "أنسى الكلام اللي فات"),
-                ("chess", "نبدأ جيم شطرنج"),
-                ("board", "اللوحة الحالية"),
-                ("resign", "تسيب الجيم"),
-                ("spy", "مين الجاسوس — جولة جديدة"),
-                ("vote", "صوّت لمين الجاسوس"),
-                ("reveal", "اكشف الجاسوس (للبادي)"),
-                ("stop", "الغي جولة الجاسوس (للبادي)"),
-                ("word", "كلمتك في مين الجاسوس"),
-                ("next", "الدور على مين يسأل مين"),
-                ("geo", "قائمة ألعاب الجغرافيا"),
-                ("flags", "علم أي بلد؟"),
-                ("places", "مكان ده في أي بلد؟"),
-                ("reverse", "تحدي الكلمة المكتوبة بالعكس"),
-                ("xo", "لعبة إكس أو تفاعلية ضد البوت"),
-                ("top", "ترتيب النقط في كل الألعاب"),
-                ("me", "نقطك انت"),
-            ]
-        )
+        from telegram import BotCommand
+        await app.bot.set_my_commands([
+            BotCommand("start", "ابدأ البوت"),
+            BotCommand("help", "المساعدة"),
+            BotCommand("games", "قائمة الألعاب"),
+            BotCommand("top", "ترتيب النقاط"),
+        ])
     except TelegramError as exc:
         log.warning("Could not set bot commands: %s", exc)
 
@@ -3556,6 +3631,7 @@ def build_application() -> Application:
     )
     app.add_handler(CommandHandler(["start"], cmd_start))
     app.add_handler(CommandHandler(["help"], cmd_help))
+    app.add_handler(CommandHandler(["games"], cmd_games))
     app.add_handler(CommandHandler(["reset"], cmd_reset))
     app.add_handler(CommandHandler(["chess", "newgame"], cmd_chess))
     app.add_handler(CommandHandler(["board"], cmd_board))
@@ -3576,6 +3652,7 @@ def build_application() -> Application:
     app.add_handler(CallbackQueryHandler(on_spy_callback, pattern=r"^spy:"))
     app.add_handler(CallbackQueryHandler(on_geo_callback, pattern=r"^geo:"))
     app.add_handler(CallbackQueryHandler(on_xo_callback, pattern=r"^xo:"))
+    app.add_handler(CallbackQueryHandler(on_games_callback, pattern=r"^games:"))
     app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
