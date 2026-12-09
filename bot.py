@@ -25,6 +25,7 @@ import asyncio
 import hashlib
 import io
 import json
+import asyncio
 import logging
 import os
 import random
@@ -42,12 +43,13 @@ from typing import Deque, Dict, List, Optional, Tuple
 # Dependencies
 # --------------------------------------------------------------------------- #
 try:
-    from telegram import InputFile, ReactionTypeEmoji, Update
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ReactionTypeEmoji, Update
     from telegram.constants import ChatAction, ChatType
     from telegram.error import InvalidToken, TelegramError
     from telegram.ext import (
         Application,
         ApplicationBuilder,
+        CallbackQueryHandler,
         ChatMemberHandler,
         CommandHandler,
         ContextTypes,
@@ -882,6 +884,11 @@ def help_text(mention: str) -> str:
         "/board — اللوحة الحالية\n"
         "/resign — تسيب الجيم\n"
         "وانت بتلعب مش محتاج تناديني: ابعت النقلة لوحدها زي e4 أو Nf3.\n\n"
+        "مين الجاسوس:\n"
+        "/spy — جولة جديدة (٣ لـ ١٢ لاعب)\n"
+        "/vote — التصويت على الجاسوس\n"
+        "/reveal — البادي بس: يقفل الجولة ويكشف\n"
+        "/stop — البادي بس: يلغي الجولة\n\n"
         "مش برد على كل رسالة، بس لما تناديني. وكلامي قصير عشان ده جروب مش محاضرة."
     )
 
@@ -1094,6 +1101,430 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await maybe_send_sticker(message)
 
 
+# --------------------------------------------------------------------------- #
+# مين الجاسوس — the second game. Own state per chat; the chess code never sees it.
+# --------------------------------------------------------------------------- #
+SPY_MIN_PLAYERS = 3
+SPY_MAX_PLAYERS = 12
+SPY_ROUND_MINUTES = 15
+SPY_SPY_WORD = "انت الجاسوس 🤫"
+SPY_JOIN = "spy:join"
+SPY_START = "spy:start"
+SPY_WORD = "spy:word"
+SPY_VOTE = "spy:vote"
+
+# Safe for a mixed group: no politics, no religion, nothing sexual, nothing that
+# could insult a person or a group.
+SPY_WORDS: Dict[str, Tuple[str, ...]] = {
+    "أكل": ("كشري", "ملوخية", "فول وطعمية", "رز بلبن", "بامية", "كبدة", "فتة", "محشي"),
+    "مشروبات": ("شاي", "قهوة", "عصير مانجا", "سوبيا", "كركديه", "تمر هندي", "عرقسوس"),
+    "أماكن": ("الكورنيش", "السوق", "النادي", "الكافيه", "الحلاق", "المغسلة", "السينما", "الحديقة"),
+    "مواصلات": ("توك توك", "ميكروباص", "أوتوبيس", "قطار", "عجلة", "تاكسي", "عربية ملاكي"),
+    "حاجات في البيت": ("تليفزيون", "تلاجة", "مروحة", "غسالة", "كنب", "سجادة", "مفتاح"),
+    "رياضة": ("كورة", "جيم", "سباحة", "بيسكول", "شطرنج", "جري"),
+    "مناسبات": ("فرح", "خطوبة", "سبوع", "عيد ميلاد", "لمة", "رحلة"),
+}
+
+
+class SpyRound:
+    """One round in one chat. Nothing here is shared with the chess game."""
+
+    def __init__(self, round_id: int, chat_id: int, host_id: int, created_at: float = 0.0) -> None:
+        self.round_id = round_id
+        self.chat_id = chat_id
+        self.host_id = host_id
+        self.players: "OrderedDict[int, str]" = OrderedDict()
+        self.category = ""
+        self.word = ""
+        self.spy_id = 0
+        self.locked = False
+        self.votes: Dict[int, int] = {}
+        self.lobby_id: Optional[int] = None
+        self.vote_id: Optional[int] = None
+        self.created_at = created_at
+        self.timeout_task: Optional[object] = None
+
+
+_spy_rounds: Dict[int, SpyRound] = {}
+_spy_counter = 0
+
+
+def spy_next_id() -> int:
+    global _spy_counter
+    _spy_counter += 1
+    return _spy_counter
+
+
+def spy_clear(chat_id: int) -> None:
+    round_ = _spy_rounds.pop(chat_id, None)
+    if round_ is None:
+        return
+    task = round_.timeout_task
+    if task is not None:
+        try:
+            task.cancel()
+        except Exception:  # noqa: BLE001 - a cancelled timer must never break a command
+            pass
+
+
+def spy_get(chat_id: int) -> Optional[SpyRound]:
+    """The live round for this chat, or None. An expired round is dropped here too."""
+    round_ = _spy_rounds.get(chat_id)
+    if round_ is None:
+        return None
+    if round_.created_at and time.monotonic() - round_.created_at > SPY_ROUND_MINUTES * 60:
+        spy_clear(chat_id)
+        return None
+    return round_
+
+
+def spy_parse(data: str) -> Tuple[str, int, int]:
+    """spy:<action>:<round_id>[:<target id>] -> (action, round_id, target)."""
+    parts = (data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    round_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    target = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+    return action, round_id, target
+
+
+def spy_lobby_text(round_: SpyRound) -> str:
+    names = "، ".join(round_.players.values()) if round_.players else "لسه محدش"
+    if round_.locked:
+        return (
+            "🕵️ مين الجاسوس — الجولة بدأت\n"
+            f"اللاعبين ({len(round_.players)}): {names}\n"
+            "كل واحد يضغط \"وريني كلمتي\" ويشوف كلمته لوحده، وميقولهاش لحد."
+        )
+    return (
+        "🕵️ مين الجاسوس؟\n"
+        f"اللاعبين ({len(round_.players)}/{SPY_MAX_PLAYERS}): {names}\n"
+        "اضغط \"أنا معاكم\" تدخل، والبادي يضغط \"يلا نبدأ\".\n"
+        f"الحد الأدنى {SPY_MIN_PLAYERS} لاعبين."
+    )
+
+
+def spy_lobby_keyboard(round_: SpyRound) -> "InlineKeyboardMarkup":
+    if round_.locked:
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton("وريني كلمتي", callback_data=f"{SPY_WORD}:{round_.round_id}")]]
+        )
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("أنا معاكم", callback_data=f"{SPY_JOIN}:{round_.round_id}")],
+            [InlineKeyboardButton("يلا نبدأ", callback_data=f"{SPY_START}:{round_.round_id}")],
+        ]
+    )
+
+
+def spy_vote_text(round_: SpyRound) -> str:
+    voted = len(round_.votes)
+    total = len(round_.players)
+    text = (
+        "صوّتوا لمين الجاسوس؟ 🕵️\n"
+        "كل واحد صوت واحد، ومينفعش تصوت لنفسك.\n"
+        f"صوّت {voted} من {total}."
+    )
+    if total and voted >= total:
+        text += "\nالكل صوّت. البادي يكتب /reveal ويقفل الجولة."
+    return text
+
+
+def spy_vote_keyboard(round_: SpyRound) -> "InlineKeyboardMarkup":
+    buttons = [
+        InlineKeyboardButton(
+            (name or "؟")[:24],
+            callback_data=f"{SPY_VOTE}:{round_.round_id}:{uid}",
+        )
+        for uid, name in round_.players.items()
+    ]
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    return InlineKeyboardMarkup(rows)
+
+
+def spy_result_text(round_: SpyRound) -> str:
+    counts: Dict[int, int] = {}
+    for target in round_.votes.values():
+        counts[target] = counts.get(target, 0) + 1
+    spy_name = round_.players.get(round_.spy_id, "؟")
+    lines = [
+        "خلصت الجولة 🕵️",
+        f"الجاسوس كان: {spy_name}",
+        f"الكلمة كانت: {round_.word} (فئة: {round_.category})",
+    ]
+    if not counts:
+        lines.append("محدش صوّت، فالجاسوس كسب 😈")
+        return "\n".join(lines)
+    ordered = sorted(counts.items(), key=lambda kv: -kv[1])
+    top = ordered[0][1]
+    leaders = [uid for uid, n in ordered if n == top]
+    tally = "، ".join(f"{round_.players.get(uid, '؟')} {n}" for uid, n in ordered)
+    lines.append(f"التصويت: {tally}")
+    if len(leaders) == 1 and leaders[0] == round_.spy_id:
+        lines.append("اللاعبين كسبوا! 🎉 الجاسوس اتكشف.")
+    elif len(leaders) > 1:
+        lines.append("التصويت اتقسم، والجاسوس كسب 😈")
+    else:
+        lines.append(f"اللاعبين صوّتوا لـ {round_.players.get(leaders[0], '؟')}، والجاسوس كسب 😈")
+    return "\n".join(lines)
+
+
+async def spy_answer(query, text: str, alert: bool = False) -> None:
+    """Private answer: only the person who tapped sees it. Never breaks the round."""
+    try:
+        await query.answer(text[:190], show_alert=alert)
+    except TelegramError as exc:
+        log.warning("spy: could not answer the tap: %s", exc)
+    except Exception as exc:  # noqa: BLE001 - an expired query must not break anything
+        log.warning("spy: could not answer the tap: %s", exc)
+
+
+async def spy_edit(query, text: str, keyboard) -> None:
+    try:
+        await query.edit_message_text(text, reply_markup=keyboard)
+    except TelegramError as exc:
+        # "message is not modified" is normal when two people tap at once
+        log.info("spy: could not update the message: %s", exc)
+    except Exception as exc:  # noqa: BLE001 - editing is cosmetic, never fatal
+        log.info("spy: could not update the message: %s", exc)
+
+
+def spy_schedule_timeout(bot, chat_id: int, round_id: int):
+    """Fifteen minutes per round, on a plain asyncio task (no extra dependency)."""
+
+    async def _expire() -> None:
+        try:
+            await asyncio.sleep(SPY_ROUND_MINUTES * 60)
+        except asyncio.CancelledError:
+            return
+        round_ = _spy_rounds.get(chat_id)
+        if round_ is None or round_.round_id != round_id:
+            return
+        _spy_rounds.pop(chat_id, None)
+        try:
+            await bot.send_message(
+                chat_id,
+                "خلص وقت الجولة (١٥ دقيقة) وقلبت لوحدها. اكتبوا /spy لو عايزين جولة جديدة.",
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed notice is not a broken round
+            log.info("spy: could not announce the timeout: %s", exc)
+
+    try:
+        return asyncio.get_running_loop().create_task(_expire())
+    except RuntimeError as exc:
+        log.info("spy: no event loop for the round timer: %s", exc)
+        return None
+
+
+async def cmd_spy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if chat is None or message is None or user is None:
+        return
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await _safe_reply(message, f"اللعبة دي للجروبات، ومحتاجة {SPY_MIN_PLAYERS} لاعبين على الأقل.")
+        return
+    if spy_get(chat.id) is not None:
+        await _safe_reply(message, "فيه جولة شغالة دلوقتي. خلصوها، أو البادي يكتب /stop.")
+        return
+    round_ = SpyRound(
+        round_id=spy_next_id(), chat_id=chat.id, host_id=user.id, created_at=time.monotonic()
+    )
+    round_.players[user.id] = display_name(user)
+    _spy_rounds[chat.id] = round_
+    if len(_spy_rounds) > MAX_TRACKED_CHATS:      # RAM stays flat on a busy bot
+        oldest = min(_spy_rounds.items(), key=lambda kv: kv[1].created_at)[0]
+        spy_clear(oldest)
+    try:
+        sent = await message.reply_text(spy_lobby_text(round_), reply_markup=spy_lobby_keyboard(round_))
+    except TelegramError as exc:
+        log.warning("spy: could not post the lobby: %s", exc)
+        spy_clear(chat.id)
+        return
+    round_.lobby_id = getattr(sent, "message_id", None)
+    round_.timeout_task = spy_schedule_timeout(context.bot, chat.id, round_.round_id)
+
+
+async def _spy_join(query, round_: SpyRound, user) -> None:
+    if round_.locked:
+        await spy_answer(query, "الجولة بدأت خلاص، استنى الجولة الجاية.")
+        return
+    if user.id in round_.players:
+        await spy_answer(query, f"انت معانا أصلاً يا {display_name(user)} 😄")
+        return
+    if len(round_.players) >= SPY_MAX_PLAYERS:
+        await spy_answer(query, f"العدد كمل ({SPY_MAX_PLAYERS}). استنوا الجولة الجاية.", alert=True)
+        return
+    round_.players[user.id] = display_name(user)
+    await spy_answer(query, f"دخلت يا {display_name(user)}")
+    await spy_edit(query, spy_lobby_text(round_), spy_lobby_keyboard(round_))
+
+
+async def _spy_start(query, round_: SpyRound, user, bot) -> None:
+    if round_.locked:
+        await spy_answer(query, "الجولة بدأت خلاص.")
+        return
+    if user.id != round_.host_id:
+        await spy_answer(query, "البادي بس هو اللي يبدأ الجولة.", alert=True)
+        return
+    if len(round_.players) < SPY_MIN_PLAYERS:
+        await spy_answer(
+            query,
+            f"لازم {SPY_MIN_PLAYERS} لاعبين على الأقل، ومعاكم {len(round_.players)}.",
+            alert=True,
+        )
+        return
+    category = random.choice(list(SPY_WORDS.keys()))
+    round_.category = category
+    round_.word = random.choice(SPY_WORDS[category])
+    round_.spy_id = random.choice(list(round_.players.keys()))
+    round_.locked = True
+    round_.votes.clear()
+    await spy_answer(query, "يلا بينا 🕵️")
+    await spy_edit(query, spy_lobby_text(round_), spy_lobby_keyboard(round_))
+    try:
+        await bot.send_message(
+            round_.chat_id,
+            f"الفئة: {category}\n"
+            "كل واحد يضغط \"وريني كلمتي\" ويشوف كلمته لوحده، وميقولهاش لحد.\n"
+            "اسألوا بعض أسئلة عن الكلمة، ولما تخلصوا اكتبوا /vote.",
+        )
+    except Exception as exc:  # noqa: BLE001 - the round is already live
+        log.info("spy: could not post the category: %s", exc)
+
+
+async def _spy_word(query, round_: SpyRound, user) -> None:
+    if not round_.locked:
+        await spy_answer(query, "استنى البادي يضغط \"يلا نبدأ\" الأول.")
+        return
+    if user.id not in round_.players:
+        await spy_answer(query, "انت مش في الجولة دي.", alert=True)
+        return
+    if user.id == round_.spy_id:
+        await spy_answer(query, SPY_SPY_WORD, alert=True)
+    else:
+        await spy_answer(query, f"كلمتك: {round_.word}", alert=True)
+
+
+async def _spy_vote(query, round_: SpyRound, user, target: int) -> None:
+    if not round_.locked:
+        await spy_answer(query, "الجولة لسه ما بدأتش.")
+        return
+    if user.id not in round_.players:
+        await spy_answer(query, "انت مش في الجولة دي.", alert=True)
+        return
+    if target not in round_.players:
+        await spy_answer(query, "اللاعب ده مش في الجولة.")
+        return
+    if target == user.id:
+        await spy_answer(query, "مينفعش تصوت لنفسك 😄", alert=True)
+        return
+    if user.id in round_.votes:
+        await spy_answer(query, "انت صوت خلاص، الصوت واحد بس.")
+        return
+    round_.votes[user.id] = target
+    await spy_answer(query, f"صوتك لـ {round_.players.get(target, '؟')}")
+    await spy_edit(query, spy_vote_text(round_), spy_vote_keyboard(round_))
+
+
+async def _handle_spy_callback(query, context) -> None:
+    chat = query.message.chat if query.message is not None else None
+    user = query.from_user
+    if chat is None or user is None:
+        await spy_answer(query, "مش لاقي الجولة.")
+        return
+    action, round_id, target = spy_parse(query.data)
+    round_ = spy_get(chat.id)
+    if round_ is None or round_.round_id != round_id:
+        await spy_answer(query, "الجولة دي خلصت. اكتبوا /spy لجولة جديدة.", alert=True)
+        return
+    if action == "join":
+        await _spy_join(query, round_, user)
+    elif action == "start":
+        await _spy_start(query, round_, user, context.bot)
+    elif action == "word":
+        await _spy_word(query, round_, user)
+    elif action == "vote":
+        await _spy_vote(query, round_, user, target)
+    else:
+        await spy_answer(query, "مش فاهم الضغطة دي.")
+
+
+async def on_spy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None:
+        return
+    try:
+        await _handle_spy_callback(query, context)
+    except Exception as exc:  # noqa: BLE001 - one bad tap must never break the round
+        log.exception("spy: callback failed: %s", exc)
+        await spy_answer(query, "حصلت مشكلة صغيرة، جرب تاني.")
+
+
+async def cmd_vote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if chat is None or message is None or user is None:
+        return
+    round_ = spy_get(chat.id)
+    if round_ is None:
+        await _safe_reply(message, "مفيش جولة شغالة. اكتب /spy ونبدأ.")
+        return
+    if not round_.locked:
+        await _safe_reply(message, "الجولة لسه ما بدأتش. البادي يضغط \"يلا نبدأ\" الأول.")
+        return
+    if user.id not in round_.players:
+        await _safe_reply(message, "انت مش في الجولة دي.")
+        return
+    if round_.vote_id is not None:
+        await _safe_reply(message, "التصويت بدأ خلاص، صوت من الرسالة اللي فوق.")
+        return
+    try:
+        sent = await message.reply_text(spy_vote_text(round_), reply_markup=spy_vote_keyboard(round_))
+    except TelegramError as exc:
+        log.warning("spy: could not post the vote: %s", exc)
+        return
+    round_.vote_id = getattr(sent, "message_id", None)
+
+
+async def cmd_reveal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if chat is None or message is None or user is None:
+        return
+    round_ = spy_get(chat.id)
+    if round_ is None:
+        await _safe_reply(message, "مفيش جولة شغالة. اكتب /spy ونبدأ.")
+        return
+    if not round_.locked:
+        await _safe_reply(message, "الجولة لسه ما بدأتش، مفيش حاجة أكشفها.")
+        return
+    if user.id != round_.host_id:
+        await _safe_reply(message, "البادي بس هو اللي يقفل الجولة ويكشف الجاسوس.")
+        return
+    await _safe_reply(message, spy_result_text(round_))
+    spy_clear(chat.id)
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if chat is None or message is None or user is None:
+        return
+    round_ = spy_get(chat.id)
+    if round_ is None:
+        await _safe_reply(message, "مفيش جولة شغالة أصلاً.")
+        return
+    if user.id != round_.host_id:
+        await _safe_reply(message, "البادي بس هو اللي يقفل الجولة.")
+        return
+    spy_clear(chat.id)
+    await _safe_reply(message, "قفلت الجولة. اكتبوا /spy لو عايزين جولة جديدة.")
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("Update %s caused an error", getattr(update, "update_id", None), exc_info=context.error)
 
@@ -1118,6 +1549,10 @@ async def post_init(app: Application) -> None:
                 ("chess", "نبدأ جيم شطرنج"),
                 ("board", "اللوحة الحالية"),
                 ("resign", "تسيب الجيم"),
+                ("spy", "مين الجاسوس — جولة جديدة"),
+                ("vote", "صوّت لمين الجاسوس"),
+                ("reveal", "اكشف الجاسوس (للبادي)"),
+                ("stop", "الغي جولة الجاسوس (للبادي)"),
             ]
         )
     except TelegramError as exc:
@@ -1138,6 +1573,11 @@ def build_application() -> Application:
     app.add_handler(CommandHandler(["chess", "newgame"], cmd_chess))
     app.add_handler(CommandHandler(["board"], cmd_board))
     app.add_handler(CommandHandler(["resign"], cmd_resign))
+    app.add_handler(CommandHandler(["spy"], cmd_spy))
+    app.add_handler(CommandHandler(["vote"], cmd_vote))
+    app.add_handler(CommandHandler(["reveal"], cmd_reveal))
+    app.add_handler(CommandHandler(["stop"], cmd_stop))
+    app.add_handler(CallbackQueryHandler(on_spy_callback, pattern=r"^spy:"))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
