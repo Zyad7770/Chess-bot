@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
@@ -40,7 +41,7 @@ from typing import Deque, Dict, List, Optional
 # Dependencies
 # --------------------------------------------------------------------------- #
 try:
-    from telegram import Update
+    from telegram import InputFile, Update
     from telegram.constants import ChatAction, ChatType
     from telegram.error import InvalidToken, TelegramError
     from telegram.ext import (
@@ -78,6 +79,12 @@ except ModuleNotFoundError:  # pragma: no cover - only on a broken install
         "    Run: pip install -r requirements.txt\n\n"
     )
     raise SystemExit(1)
+
+try:
+    from PIL import Image
+except ModuleNotFoundError:  # pragma: no cover - board image is optional
+    Image = None  # type: ignore[assignment]  # the text board still works
+
 
 
 # --------------------------------------------------------------------------- #
@@ -148,6 +155,8 @@ try:
 except ValueError:
     ENGINE_DEPTH = 12
 ENGINE_TIMEOUT = 20.0
+LICHESS_BOARD_URL = "https://lichess1.org/export/fen.gif"
+BOARD_IMAGE_TIMEOUT = 8.0   # a slow picture must never hold up the game
 MOVE_PREFIXES = (
     "العبلي", "العب", "العبي", "حرك", "حركي", "نقلة", "play", "move", "go", "أنا",
 )
@@ -597,7 +606,51 @@ async def _safe_reply(message, text: str, parse_mode: Optional[str] = None) -> N
         log.warning("could not send reply: %s", exc)
 
 
-async def send_board(message, board: "chess.Board", note: str = "") -> None:
+def last_uci(board: "chess.Board") -> str:
+    return board.move_stack[-1].uci() if board.move_stack else ""
+
+
+async def board_png(board: "chess.Board", last_move_uci: str = "") -> Optional[bytes]:
+    """Lichess draws the position as a GIF; Telegram needs a photo, so convert frame 1 to PNG."""
+    if Image is None:
+        return None
+    params = {"fen": board.fen(), "color": "white"}
+    if last_move_uci:                      # an empty lastMove= is a 400 on their side
+        params["lastMove"] = last_move_uci
+    try:
+        async with httpx.AsyncClient(timeout=BOARD_IMAGE_TIMEOUT, follow_redirects=True) as client:
+            response = await client.get(LICHESS_BOARD_URL, params=params)
+            response.raise_for_status()
+            raw = response.content
+        if not raw:
+            return None
+
+        def _to_png(data: bytes) -> bytes:
+            with Image.open(io.BytesIO(data)) as image:
+                buffer = io.BytesIO()
+                image.convert("RGB").save(buffer, format="PNG")
+                return buffer.getvalue()
+
+        return await asyncio.to_thread(_to_png, raw)
+    except Exception as exc:  # noqa: BLE001 - the text board is the fallback
+        log.warning("board image failed: %s", exc)
+        return None
+
+
+async def send_board(
+    message, board: "chess.Board", note: str = "", last_move_uci: str = ""
+) -> None:
+    """Picture first, monospace text if the picture cannot be fetched or sent."""
+    png = await board_png(board, last_move_uci)
+    if png:
+        try:
+            await message.reply_photo(
+                photo=InputFile(io.BytesIO(png), filename="board.png"),
+                caption=(note[:1000] or None),
+            )
+            return
+        except TelegramError as exc:
+            log.warning("could not send board photo: %s", exc)
     body = f"<pre>{escape(render_board(board))}</pre>"
     if note:
         body = f"{body}\n{escape(note)}"
@@ -608,7 +661,9 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
     human_san = board.san(move)
     board.push(move)
     if board.is_game_over():
-        await send_board(message, board, f"نقلتك {human_san}. {result_text(board)}")
+        await send_board(
+            message, board, f"نقلتك {human_san}. {result_text(board)}", last_move_uci=move.uci()
+        )
         return
 
     engine_note = ""
@@ -632,7 +687,7 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
     tail = result_text(board)
     if tail:
         note = f"{note} {tail}"
-    await send_board(message, board, note)
+    await send_board(message, board, note, last_move_uci=last_uci(board))
 
 
 # --------------------------------------------------------------------------- #
@@ -718,7 +773,7 @@ async def cmd_board(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         note = "دورك انت (الأبيض)."
     else:
         note = "دوري أنا (الأسود)، استنى ثانية."
-    await send_board(message, state.board, note)
+    await send_board(message, state.board, note, last_move_uci=last_uci(state.board))
 
 
 async def cmd_resign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

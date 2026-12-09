@@ -7,3 +7,5 @@ google-genai==3.8.0
 chess==2.0.0
 # Async HTTPS calls to the public Stockfish endpoints. Same version PTB uses.
 httpx==0.28.1
+# Turns the Lichess board GIF into a PNG so Telegram can send it as a photo.
+pillow==13.0.0
