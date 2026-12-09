@@ -190,6 +190,11 @@ ENGINE_TIMEOUT = 20.0
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STICKERS_DIR = os.path.join(BASE_DIR, "stickers")
 STICKERS_ZIP = os.path.join(BASE_DIR, "stickers.zip")
+# ---- chiming in on ordinary group talk (no mention, no reply) ----
+# Set CHIME_IN_CHANCE = 0 and the bot is back to answering only when addressed.
+CHIME_IN_CHANCE = 0.12      # share of ordinary group messages it may jump into
+CHIME_IN_COOLDOWN = 180     # seconds: at most one chime-in per chat in this window
+CHIME_IN_MIN_CHARS = 8      # shorter messages are never worth a reply
 STICKER_CHANCE = 0.25       # share of chat replies that also get a sticker
 COMMENTARY_CHANCE = 0.45    # share of moves that also get a one-line comment
 REACTION_CHANCE = 0.35      # share of chat replies that get a reaction
@@ -281,7 +286,7 @@ SYSTEM_PROMPT = PERSONA + """
 class ChatState:
     __slots__ = (
         "history", "reply_times", "last_hash", "last_hash_at", "last_notice_at",
-        "board", "thinking",
+        "board", "thinking", "last_chime_at",
     )
 
     def __init__(self) -> None:
@@ -292,6 +297,7 @@ class ChatState:
         self.last_hash: Optional[str] = None
         self.last_hash_at: float = 0.0
         self.last_notice_at: float = float("-inf")  # -inf = never sent yet
+        self.last_chime_at: float = float("-inf")   # last time it joined in unasked
 
 
 _states: "OrderedDict[int, ChatState]" = OrderedDict()
@@ -765,6 +771,29 @@ def display_name(user) -> str:
     return name or (user.username or "عضو")
 
 
+def chime_in_ok(chat_id: int, message, text: str, state: ChatState, now: float) -> bool:
+    """May the bot join a group message it was not addressed in? Usually no."""
+    if CHIME_IN_CHANCE <= 0:
+        return False
+    if len(text) < CHIME_IN_MIN_CHARS:
+        return False
+    if text.startswith("/"):
+        return False
+    if getattr(message, "forward_from_chat", None) is not None:
+        return False                                   # forwarded channel post
+    if getattr(message, "is_automatic_forward", False):
+        return False                                   # channel auto-forward
+    if state.board is not None and not state.board.is_game_over():
+        return False                                   # a chess game has its own flow
+    if spy_get(chat_id) is not None:
+        return False                                   # a spy round has its own flow
+    if geo_get(chat_id) is not None:
+        return False                                   # a geography round has its own flow
+    if now - state.last_chime_at < CHIME_IN_COOLDOWN:
+        return False
+    return random.random() < CHIME_IN_CHANCE
+
+
 def is_for_me(message, bot) -> bool:
     """True when the message @mentions the bot or replies to one of its messages."""
     reply = message.reply_to_message
@@ -1035,11 +1064,16 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
     human_san = board.san(move)
     human_bucket = move_bucket(board, move)
     board.push(move)
+    human_gave_check = board.is_check()      # before the engine answers
     await react(message, CHESS_MOVE_REACTION)
     if board.is_game_over():
-        await send_board(
-            message, board, f"نقلتك {human_san}. {result_text(board)}", last_move_uci=move.uci()
-        )
+        note = f"نقلتك {human_san}. {result_text(board)}"
+        outcome = board.outcome()
+        if outcome is not None and outcome.winner == chess.WHITE:
+            extra = frustration_line(message.chat.id)      # it just lost: sometimes it grumbles
+            if extra:
+                note += "\n" + extra
+        await send_board(message, board, note, last_move_uci=move.uci())
         await react(message, win_reaction(board))
         await maybe_send_sticker(message, force=True)
         return
@@ -1068,13 +1102,27 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
         bucket = bot_bucket or human_bucket or (
             "opening" if board.fullmove_number <= 4 else "generic"
         )
-    comment = pick_commentary(bucket)
+    impressed = ""
+    if human_gave_check or human_bucket in ("capture", "promotion"):
+        impressed = reaction_line(message.chat.id, IMPRESSED_LINES, IMPRESSED_CHANCE)
+    comment = "" if impressed else pick_commentary(bucket)
     note = f"نقلتك {human_san}. لعبت {bot_san}.{engine_note}"
+    tail = result_text(board)
+    win_extra = ""
+    if tail:
+        outcome = board.outcome()
+        if outcome is not None and outcome.winner == chess.BLACK:
+            win_extra = reaction_line(message.chat.id, WIN_LINES, WIN_CHANCE)
+    if win_extra:
+        impressed = ""                      # one reaction line at most
     if comment:
         note = f"{note} {comment}"
-    tail = result_text(board)
     if tail:
         note = f"{note} {tail}"
+    if win_extra:
+        note = f"{note}\n{win_extra}"
+    elif impressed:
+        note = f"{note}\n{impressed}"
     await send_board(message, board, note, last_move_uci=last_uci(board))
     if tail:
         await react(message, win_reaction(board))
@@ -1186,6 +1234,129 @@ def pick_commentary(bucket: str) -> str:
     return random.choice(lines)
 
 
+# --------------------------------------------------------------------------- #
+# Reaction pools: short Egyptian lines, one pool per moment.
+# One line at a time, occasionally, never twice in a row in the same chat, never aimed at a person.
+# --------------------------------------------------------------------------- #
+FRUSTRATION_LINES = (
+    "أنا زهقت منكم كلكم",
+    "أنا زهقت من المجتمع",
+    "انت عاق أوي",
+    "بس يا حبيبي خليك هادي",
+    "حرام عليكم",
+    "طب خلاص، أنا قاعد ساكت",
+    "لا مؤاخذة يعني، ده كتير",
+    "يا نهار اسود",
+    "أنا هتجنن",
+    "لأ بقى، ده كتير أوي",
+    "طب بص، أنا هقوم",
+    "مش قادر",
+    "أنا تعبت",
+    "ده كلام؟!",
+    "بقى كده؟",
+    "يا خبر",
+    "أنا مش مصدق",
+    "تاني؟!",
+    "لا لا لا، مش معقول",
+    "عايز أخلع",
+    "خلاص، أنا زهقت",
+    "مليت",
+    "ده أنا هسيبهالك",
+    "طيب ما تيجي هنا",
+    "هو انت فاكرني مين",
+    "متقلبها هزار صح؟",
+    "أنا هعمل نفسي مش شايف",
+    "أعصابك يا معلم",
+    "اهدى اهدى",
+    "خد نفس",
+    "ده أنا اللي هقعد أعيط",
+    "آه يعني، تمام",
+    "ماشي يا عم",
+    "براحتك",
+    "يا حلاوة",
+    "ده أنا فرحان أوي",
+    "طبعاً، أكيد",
+    "شكراً على الدعم",
+)
+TEASE_LINES = (
+    "خلاص بطل هزار",
+    "أنا حساس يا جماعة",
+    "بلاش تريقة، أنا بتزعل",
+    "طب ما تيجي جرب انت",
+    "سهل الكلام من بره",
+    "أنا هقفل",
+    "مش هرد",
+    "أعمل نفسي مش موجود",
+    "اتصرفوا انتوا",
+    "أنا خارج",
+    "سلام",
+    "أنا مش هنا",
+)
+WIN_LINES = (
+    "إيه ده! أنا جامد",
+    "شفت النقلة دي؟",
+    "خدتلك بالك؟",
+    "يلا بقى، دورك",
+    "هه، خيرها في غيرها",
+    "معلش يا معلم، المرة الجاية",
+    "أنا مش سهل",
+    "ده أنا واخد بالي",
+    "النقلة دي محسوبة",
+    "يلا نلعب تاني",
+    "أنا في الفورم النهاردة",
+    "شوفت الأداء؟",
+)
+IMPRESSED_LINES = (
+    "يا سلام",
+    "ده كلام كبير",
+    "جامد والله",
+    "إيه الحلاوة دي",
+    "بص بقى",
+    "شوفت؟",
+    "ده أنا مش مصدق عيني",
+    "حلو أوي",
+    "تحفة",
+    "جميل أوي",
+    "ده شغل نضيف",
+    "برافو عليك",
+)
+# Each pool has its own dial, so one can be made quieter without touching the rest.
+FRUSTRATION_CHANCE = 0.4      # a chess loss, a spy round ending, a tease
+TEASE_CHANCE = 0.4            # someone winding the bot up in chat
+WIN_CHANCE = 0.4              # the bot wins a game, or the group catches the spy
+IMPRESSED_CHANCE = 0.4        # the human plays a strong move
+TEASE_HINTS = (
+    "غبي", "بليد", "فاشل", "عبيط", "بتخرف", "بتهبد", "هبد", "بتفتي", "بتخبص",
+    "مش فاهم حاجة", "ماتعرفش", "مبتعرفش", "اسكت", "خرس", "كفاية", "زبالة", "تافه",
+)
+_reaction_last: "OrderedDict[int, bool]" = OrderedDict()
+
+
+def is_teasing(text: str) -> bool:
+    """A cheap read on whether the message is winding the bot up."""
+    low = (text or "").lower()
+    return any(hint in low for hint in TEASE_HINTS)
+
+
+def reaction_line(chat_id: int, lines: Tuple[str, ...], chance: float) -> str:
+    """One line from one pool, occasionally, and never two in a row in the same chat."""
+    if _reaction_last.get(chat_id):
+        _reaction_last[chat_id] = False         # the last moment already got a line
+        return ""
+    if random.random() >= chance:
+        return ""
+    _reaction_last[chat_id] = True
+    _reaction_last.move_to_end(chat_id)
+    while len(_reaction_last) > MAX_TRACKED_CHATS:
+        _reaction_last.popitem(last=False)
+    return random.choice(lines)
+
+
+def frustration_line(chat_id: int, chance: Optional[float] = None) -> str:
+    """Shortcut for the losing/bored pool."""
+    return reaction_line(chat_id, FRUSTRATION_LINES, FRUSTRATION_CHANCE if chance is None else chance)
+
+
 def win_reaction(board: "chess.Board") -> str:
     outcome = board.outcome()
     if outcome is None or outcome.winner is None:
@@ -1218,6 +1389,9 @@ def help_text(mention: str) -> str:
         "/stop — البادي بس: يلغي الجولة\n"
         "/word — يبعتلك كلمتك في الخاص (أو اكتب كلمتي)\n"
         "/next — الدور على مين يسأل مين (اختياري)\n"
+        "/geo — قائمة ألعاب الجغرافيا\n"
+        "/flags — علم أي بلد؟\n"
+        "/places — مكان ده في أي بلد؟\n"
         "/top — ترتيب النقط في الجروب\n"
         "/me — نقطك انت\n\n"
         "مش برد على كل رسالة، بس لما تناديني. وكلامي قصير عشان ده جروب مش محاضرة."
@@ -1258,6 +1432,9 @@ async def cmd_chess(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     message = update.effective_message
     if chat is None or message is None:
+        return
+    if geo_get(chat.id) is not None:
+        await _safe_reply(message, "فيه جولة جغرافيا شغالة. خلصوها الأول وبعدها نلعب شطرنج.")
         return
     state = get_state(chat.id)
     state.board = chess.Board()
@@ -1385,12 +1562,25 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await spy_send_word(context, message, user, chat)
         return
 
-    if not addressed:
-        return                                # stay quiet unless called
+    geo_round = geo_get(chat.id)
+    if geo_round is not None:
+        # A round is live: whatever is typed is a guess. A wrong one ends nothing.
+        await geo_handle_guess(geo_round, message, text, user)
+        return
 
     if is_game_noise(chat.id, message, text):
-        log.info("chat %s: button label or reply to a game message ignored", chat.id)
+        if addressed:
+            log.info("chat %s: button label or reply to a game message ignored", chat.id)
         return
+
+    chime_in = False
+    if not addressed:
+        # Not called: it may still jump in, rarely, on ordinary group talk.
+        if not chime_in_ok(chat.id, message, text, state, now):
+            return
+        chime_in = True
+        state.last_chime_at = now
+        log.info("chat %s: chiming in on an ordinary message", chat.id)
 
     if is_duplicate(state, text, now):
         log.info("chat %s: duplicate message ignored", chat.id)
@@ -1420,6 +1610,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         reply = await generate_reply(build_contents(state), extra_system, chat_id=chat.id)
     except Exception as exc:  # noqa: BLE001 - never let one message kill the bot
         log.warning("chat %s: no model answered (%s)", chat.id, _short_error(exc))
+        if chime_in:
+            return                            # never announce a failure into a chat it was not part of
         if now - state.last_notice_at > ERROR_NOTICE_WINDOW:
             state.last_notice_at = now
             try:
@@ -1431,6 +1623,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     reply = clean_reply(reply)
     if not reply:
         return
+    if is_teasing(text):
+        extra = reaction_line(chat.id, TEASE_LINES, TEASE_CHANCE)   # sometimes it bites back
+        if extra:
+            reply = f"{reply}\n{extra}"
     remember(chat.id, "model", reply)
     try:
         await message.reply_text(reply)
@@ -1495,6 +1691,521 @@ SPY_WORDS: Dict[str, Tuple[str, ...]] = {
         "بيبسي", "كوكاكولا", "شيبسي", "نوتيلا", "نسكافيه", "آيفون", "سامسونج", "نايكي",
     ),
 }
+
+
+# --------------------------------------------------------------------------- #
+# Geography: flags and places. Own rounds, same scoreboard as the spy game.
+# --------------------------------------------------------------------------- #
+GEO_ROUND_SECONDS = 60        # nobody guessed in time: the answer comes out, no points
+GEO_POINTS_CORRECT = 1        # first correct answer
+GEO_FLAG_URL = "https://flagcdn.com/w320/{code}.png"
+GEO_IMAGE_TIMEOUT = 12.0
+GEO_USER_AGENT = "chess-club-bot/1.0 (Telegram group bot)"
+GEO_MAP_URL = "https://www.google.com/maps?q={lat},{lon}"
+
+# iso2 -> (arabic name, english name, other answers people actually type)
+# Flags come from flagcdn.com: free, no key, no card.
+COUNTRIES: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
+    "eg": ("مصر", "Egypt", ("مصر", "masr", "misr")),
+    "sa": ("السعودية", "Saudi Arabia", ("السعوديه", "ksa", "saudi")),
+    "ae": ("الإمارات", "United Arab Emirates", ("الامارات", "امارات", "uae", "emirates", "dubai")),
+    "kw": ("الكويت", "Kuwait", ("كويت",)),
+    "qa": ("قطر", "Qatar", ()),
+    "bh": ("البحرين", "Bahrain", ("بحرين",)),
+    "om": ("عمان", "Oman", ("عمان", "oman")),
+    "jo": ("الأردن", "Jordan", ("الاردن", "اردن")),
+    "lb": ("لبنان", "Lebanon", ("لبنان", "lebanon")),
+    "sy": ("سوريا", "Syria", ("سوريا", "سوريه")),
+    "iq": ("العراق", "Iraq", ("عراق",)),
+    "ps": ("فلسطين", "Palestine", ("فلسطين", "palestine")),
+    "ma": ("المغرب", "Morocco", ("مغرب", "maroc")),
+    "dz": ("الجزائر", "Algeria", ("الجزاير", "algerie")),
+    "tn": ("تونس", "Tunisia", ("تونس", "tunisie")),
+    "ly": ("ليبيا", "Libya", ("ليبيا", "libya")),
+    "sd": ("السودان", "Sudan", ("سودان",)),
+    "ye": ("اليمن", "Yemen", ("يمن",)),
+    "tr": ("تركيا", "Turkey", ("تركيا", "türkiye", "turkiye")),
+    "ir": ("إيران", "Iran", ("ايران", "iran")),
+    "us": ("أمريكا", "United States", ("امريكا", "usa", "us", "america", "united states of america")),
+    "gb": ("بريطانيا", "United Kingdom", ("بريطانيا", "uk", "england", "britain", "great britain")),
+    "fr": ("فرنسا", "France", ("فرنسا", "france")),
+    "de": ("ألمانيا", "Germany", ("المانيا", "deutschland")),
+    "it": ("إيطاليا", "Italy", ("ايطاليا", "italia")),
+    "es": ("إسبانيا", "Spain", ("اسبانيا", "espana", "españa")),
+    "pt": ("البرتغال", "Portugal", ("برتغال",)),
+    "nl": ("هولندا", "Netherlands", ("هولندا", "holland")),
+    "be": ("بلجيكا", "Belgium", ("بلجيكا", "belgie")),
+    "ch": ("سويسرا", "Switzerland", ("سويسرا", "schweiz")),
+    "at": ("النمسا", "Austria", ("نمسا", "osterreich")),
+    "se": ("السويد", "Sweden", ("سويد",)),
+    "no": ("النرويج", "Norway", ("نرويج",)),
+    "dk": ("الدنمارك", "Denmark", ("دنمارك",)),
+    "fi": ("فنلندا", "Finland", ("فنلندا", "finland")),
+    "pl": ("بولندا", "Poland", ("بولندا", "polska")),
+    "ru": ("روسيا", "Russia", ("روسيا", "russia")),
+    "ua": ("أوكرانيا", "Ukraine", ("اوكرانيا", "ukraine")),
+    "gr": ("اليونان", "Greece", ("يونان", "hellas")),
+    "cz": ("التشيك", "Czechia", ("التشيك", "czech republic", "czechia")),
+    "cn": ("الصين", "China", ("صين", "china")),
+    "jp": ("اليابان", "Japan", ("يابان", "nippon")),
+    "kr": ("كوريا الجنوبية", "South Korea", ("كوريا", "korea", "south korea")),
+    "in": ("الهند", "India", ("هند", "india")),
+    "pk": ("باكستان", "Pakistan", ("باكستان", "pakistan")),
+    "bd": ("بنغلاديش", "Bangladesh", ("بنغلاديش", "bangladesh")),
+    "id": ("إندونيسيا", "Indonesia", ("اندونيسيا", "indonesia")),
+    "my": ("ماليزيا", "Malaysia", ("ماليزيا", "malaysia")),
+    "th": ("تايلاند", "Thailand", ("تايلاند", "thailand", "siam")),
+    "vn": ("فيتنام", "Vietnam", ("فيتنام", "viet nam")),
+    "ph": ("الفلبين", "Philippines", ("فلبين",)),
+    "kh": ("كمبوديا", "Cambodia", ("كمبوديا", "cambodia")),
+    "au": ("أستراليا", "Australia", ("استراليا", "australia")),
+    "nz": ("نيوزيلندا", "New Zealand", ("نيوزيلندا", "new zealand")),
+    "ca": ("كندا", "Canada", ("كندا", "canada")),
+    "mx": ("المكسيك", "Mexico", ("مكسيك", "mexico", "mexico city")),
+    "br": ("البرازيل", "Brazil", ("برازيل", "brasil")),
+    "ar": ("الأرجنتين", "Argentina", ("الارجنتين", "argentina")),
+    "cl": ("تشيلي", "Chile", ("تشيلي", "chile")),
+    "pe": ("بيرو", "Peru", ("بيرو", "peru")),
+    "co": ("كولومبيا", "Colombia", ("كولومبيا", "colombia")),
+    "za": ("جنوب أفريقيا", "South Africa", ("جنوب افريقيا", "south africa")),
+    "ng": ("نيجيريا", "Nigeria", ("نيجيريا", "nigeria")),
+    "ke": ("كينيا", "Kenya", ("كينيا", "kenya")),
+    "et": ("إثيوبيا", "Ethiopia", ("اثيوبيا", "ethiopia")),
+    "gh": ("غانا", "Ghana", ("غانا", "ghana")),
+    "tz": ("تنزانيا", "Tanzania", ("تنزانيا", "tanzania")),
+    "sn": ("السنغال", "Senegal", ("السنغال", "senegal")),
+    "kz": ("كازاخستان", "Kazakhstan", ("كازاخستان", "kazakhstan")),
+    "af": ("أفغانستان", "Afghanistan", ("افغانستان", "afghanistan")),
+    "np": ("نيبال", "Nepal", ("نيبال", "nepal")),
+}
+
+# (arabic landmark, country iso2, photo, lat, lon). Every entry was checked against
+# OpenStreetMap: the coordinates fall inside the country it is scored as, and the
+# photo is the one Wikipedia/Wikimedia returns for that landmark.
+PLACES: Tuple[Tuple[str, str, str, float, float], ...] = (
+    ("برج خليفة", "ae", "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/90/Burj_Khalifa_%28worlds_tallest_building%29_and_the_Dubai_skyline_%2825781049892%29.jpg/960px-Burj_Khalifa_%28worlds_tallest_building%29_and_the_Dubai_skyline_%2825781049892%29.jpg", 25.1972, 55.2742),
+    ("نهر بيريتو مورينو الجليدي", "ar", "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c8/Perito_Moreno_Glacier_2023.jpg/960px-Perito_Moreno_Glacier_2023.jpg", -50.5, -73.13333),
+    ("دار أوبرا سيدني", "au", "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/e1/Sydney_Opera_House_2026.jpg/960px-Sydney_Opera_House_2026.jpg", -33.85681, 151.21514),
+    ("تمثال المسيح الفادي", "br", "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4f/Christ_the_Redeemer_-_Cristo_Redentor.jpg/960px-Christ_the_Redeemer_-_Cristo_Redentor.jpg", -22.95194, -43.21056),
+    ("تماثيل موآي في آهو تونجاريكي", "cl", "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/41/Ahu-Tongariki-from-south-west-2013.jpg/960px-Ahu-Tongariki-from-south-west-2013.jpg", -27.12583, -109.27694),
+    ("سور الصين العظيم", "cn", "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/23/The_Great_Wall_of_China_at_Jinshanling-edit.jpg/960px-The_Great_Wall_of_China_at_Jinshanling-edit.jpg", 40.43139, 116.56444),
+    ("بوابة براندنبورغ", "de", "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/a6/Brandenburger_Tor_abends.jpg/960px-Brandenburger_Tor_abends.jpg", 52.5163, 13.3777),
+    ("الهرم الأكبر", "eg", "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/e7/Great_Pyramid_of_Giza_-_Pyramid_of_Khufu.jpg/960px-Great_Pyramid_of_Giza_-_Pyramid_of_Khufu.jpg", 29.97917, 31.13417),
+    ("ساجرادا فاميليا", "es", "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ef/SF_maig_2_cropped.jpg/960px-SF_maig_2_cropped.jpg", 41.40369, 2.17433),
+    ("برج إيفل", "fr", "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/85/Tour_Eiffel_Wikimedia_Commons_%28cropped%29.jpg/960px-Tour_Eiffel_Wikimedia_Commons_%28cropped%29.jpg", 48.85822, 2.2945),
+    ("بيج بن", "gb", "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/05/Elizabeth_Tower_and_the_north_front_of_the_Palace_of_Westminster%2C_London.jpg/960px-Elizabeth_Tower_and_the_north_front_of_the_Palace_of_Westminster%2C_London.jpg", 51.5007, -0.1245),
+    ("الأكروبوليس", "gr", "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/2c/1029_Acropolis_of_Athens_in_Greece_at_night_Photo_by_Giles_Laurent.jpg/960px-1029_Acropolis_of_Athens_in_Greece_at_night_Photo_by_Giles_Laurent.jpg", 37.97167, 23.72611),
+    ("بوروبودور", "id", "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/25/Pradaksina.jpg/960px-Pradaksina.jpg", -7.608, 110.204),
+    ("تاج محل", "in", "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/1d/Taj_Mahal_%28Edited%29.jpeg/960px-Taj_Mahal_%28Edited%29.jpeg", 27.175, 78.0419),
+    ("الكولوسيوم", "it", "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/de/Colosseo_2020.jpg/960px-Colosseo_2020.jpg", 41.8903, 12.4922),
+    ("البتراء", "jo", "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/e8/Al_Deir_Petra.JPG/960px-Al_Deir_Petra.JPG", 30.33821, 35.43098),
+    ("جبل فوجي", "jp", "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f8/View_of_Mount_Fuji_from_%C5%8Cwakudani_20211202.jpg/960px-View_of_Mount_Fuji_from_%C5%8Cwakudani_20211202.jpg", 35.36083, 138.7275),
+    ("أنغكور وات", "kh", "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/41/Angkor_Wat.jpg/960px-Angkor_Wat.jpg", 13.4125, 103.86667),
+    ("مسجد الحسن الثاني", "ma", "https://thumb.wikimedia.org/wikipedia/en/thumb/c/ce/Hassan_II_mosque%2C_Casablanca_2.jpg/960px-Hassan_II_mosque%2C_Casablanca_2.jpg", 33.6085, -7.6327),
+    ("تشيتشن إيتزا", "mx", "https://thumb.wikimedia.org/wikipedia/commons/thumb/5/51/Chichen_Itza_3.jpg/960px-Chichen_Itza_3.jpg", 20.68306, -88.56861),
+    ("ماتشو بيتشو", "pe", "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/bb/Machu_Picchu%2C_2023_%28012%29.jpg/960px-Machu_Picchu%2C_2023_%28012%29.jpg", -13.16333, -72.54556),
+    ("برج بيليم", "pt", "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/65/Torre_Bel%C3%A9m_April_2009-4a.jpg/960px-Torre_Bel%C3%A9m_April_2009-4a.jpg", 38.69167, -9.21611),
+    ("كاتدرائية القديس باسيل", "ru", "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/18/Saint_Basil%27s_Cathedral_in_Moscow.jpg/960px-Saint_Basil%27s_Cathedral_in_Moscow.jpg", 55.7525, 37.62306),
+    ("القصر الكبير في بانكوك", "th", "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c7/0005574_-_Wat_Phra_Kaew_006.jpg/960px-0005574_-_Wat_Phra_Kaew_006.jpg", 13.7501, 100.492),
+    ("آيا صوفيا", "tr", "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4a/Hagia_Sophia_%28228968325%29.jpeg/960px-Hagia_Sophia_%28228968325%29.jpeg", 41.00833, 28.98),
+    ("جبل كليمنجارو", "tz", "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6c/Kilimanjaro_from_Amboseli.jpg/960px-Kilimanjaro_from_Amboseli.jpg", -3.07641, 37.354),
+    ("تمثال الحرية", "us", "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/89/Front_view_of_Statue_of_Liberty_%28cropped%29.jpg/960px-Front_view_of_Statue_of_Liberty_%28cropped%29.jpg", 40.68917, -74.04444),
+    ("جبل الطاولة", "za", "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/dc/Table_Mountain_DanieVDM.jpg/960px-Table_Mountain_DanieVDM.jpg", -33.96218, 18.40988),
+)
+
+
+# إضافات موسعة لمعالم ومدن معروفة حول العالم. روابط الصور تستخدم Wikimedia Commons.
+# الإحداثيات للمعلم نفسه، والإجابة هي الدولة التي يقع فيها.
+_EXTRA_PLACES = (
+    ("نافورة تريفي", "it", "Trevi_Fountain_Rome_Italy_2.jpg", 41.9009, 12.4833),
+    ("برج بيزا المائل", "it", "Leaning_Tower_of_Pisa.jpg", 43.7230, 10.3966),
+    ("قناة البندقية الكبرى", "it", "Grand_Canal_Venice.jpg", 45.4408, 12.3155),
+    ("قصر فرساي", "fr", "Palace_of_Versailles,_France.jpg", 48.8049, 2.1204),
+    ("متحف اللوفر", "fr", "Louvre_Museum_Wikimedia_Commons.jpg", 48.8606, 2.3376),
+    ("قوس النصر", "fr", "Arc_de_Triomphe,_Paris_21_October_2010.jpg", 48.8738, 2.2950),
+    ("مون سان ميشيل", "fr", "Mont_Saint-Michel_from_the_south.jpg", 48.6361, -1.5115),
+    ("قلعة نويشفانشتاين", "de", "Neuschwanstein_Castle_2013.jpg", 47.5576, 10.7498),
+    ("كاتدرائية كولونيا", "de", "Cologne_Cathedral_night.jpg", 50.9413, 6.9583),
+    ("مبنى الرايخستاغ", "de", "Reichstag_building_Berlin_view_from_west.jpg", 52.5186, 13.3762),
+    ("طواحين كيندردايك", "nl", "Kinderdijk风车.jpg", 51.8833, 4.6333),
+    ("القصر الملكي في أمستردام", "nl", "Royal_Palace_Amsterdam.jpg", 52.3731, 4.8913),
+    ("المدينة القديمة في براغ", "cz", "Prague_Old_Town_Square.jpg", 50.0875, 14.4213),
+    ("جسر تشارلز", "cz", "Charles_Bridge_Prague_Czech_Republic.jpg", 50.0865, 14.4114),
+    ("قلعة إدنبرة", "gb", "Edinburgh_Castle_from_the_south_east.JPG", 55.9486, -3.1999),
+    ("ستونهنج", "gb", "Stonehenge.jpg", 51.1789, -1.8262),
+    ("قصر باكنغهام", "gb", "Buckingham_Palace_from_gardens,_London,_UK_-_Diliff.jpg", 51.5014, -0.1419),
+    ("ساعة بيغ بن", "gb", "Big_Ben,_London,_England.jpg", 51.5007, -0.1246),
+    ("كنيسة ساغرادا فاميليا", "es", "Sagrada_Familia_8-12-14.jpg", 41.4036, 2.1744),
+    ("قصر الحمراء", "es", "Alhambra_evening_panorama_Mirador_San_Nicolas.jpg", 37.1760, -3.5881),
+    ("ساحة إسبانيا في إشبيلية", "es", "Plaza_de_España_Sevilla.jpg", 37.3772, -5.9869),
+    ("معبد بارثينون", "gr", "The_Parthenon_in_Athens.jpg", 37.9715, 23.7267),
+    ("دير ميتيورا", "gr", "Meteora,_Greece.jpg", 39.7217, 21.6306),
+    ("كنيسة سان ماركو", "it", "St_Mark's_Basilica,_Venice.jpg", 45.4345, 12.3397),
+    ("جسر ريالتو", "it", "Rialto_Bridge_Venice.jpg", 45.4380, 12.3359),
+    ("قصر الدوج", "it", "Doge's_Palace,_Venice.jpg", 45.4337, 12.3404),
+    ("جبل ماترهورن", "ch", "Matterhorn_from_Domhütte_-_2.jpg", 45.9763, 7.6586),
+    ("بحيرة لوسيرن", "ch", "Lake_Lucerne.jpg", 46.9800, 8.4000),
+    ("نافورة جنيف", "ch", "Jet_d'eau_Geneva.jpg", 46.2074, 6.1559),
+    ("قاعة مدينة بروكسل", "be", "Brussels_Town_Hall.jpg", 50.8467, 4.3525),
+    ("قلعة هوهنسالزبورغ", "at", "Festung_Hohensalzburg_2009.jpg", 47.7945, 13.0477),
+    ("قصر شونبرون", "at", "Schoenbrunn_Palace_Vienna.jpg", 48.1845, 16.3122),
+    ("مبنى البرلمان المجري", "hu", "Hungarian_Parliament_Building_from_across_the_Danube.jpg", 47.5070, 19.0450),
+    ("قلعة بودا", "hu", "Buda_Castle_Budapest_Hungary.jpg", 47.4960, 19.0399),
+    ("المدينة القديمة في دوبروفنيك", "hr", "Dubrovnik_old_town_view.jpg", 42.6403, 18.1100),
+    ("جسر موستار القديم", "ba", "Stari_Most_in_Mostar.jpg", 43.3373, 17.8150),
+    ("كنيسة هال غريمسكيركيا", "is", "Hallgrimskirkja_Church_Reykjavik.jpg", 64.1420, -21.9266),
+    ("الشفق القطبي في آيسلندا", "is", "Aurora_borealis_over_Iceland.jpg", 64.1466, -21.9426),
+    ("مضيق جيرانجير", "no", "Geirangerfjord_from_Flydalsjuvet,_2009_June.jpg", 62.1048, 7.0940),
+    ("صخرة بريكستولين", "no", "Preikestolen_Norway.jpg", 58.9860, 6.1880),
+    ("مبنى بلدية ستوكهولم", "se", "Stockholm_City_Hall.jpg", 59.3275, 18.0540),
+    ("قلعة أوساكا", "jp", "Osaka_Castle_02bs.jpg", 34.6873, 135.5262),
+    ("معبد سينسو جي", "jp", "Sensoji_Temple_Asakusa_Tokyo_Japan.jpg", 35.7148, 139.7967),
+    ("تقاطع شيبويا", "jp", "Shibuya_Crossing_2018.jpg", 35.6595, 139.7005),
+    ("برج طوكيو", "jp", "Tokyo_Tower_and_around_Skyscrapers.jpg", 35.6586, 139.7454),
+    ("قصر جيونغبوكغونغ", "kr", "Gyeongbokgung_Palace_Seoul.jpg", 37.5796, 126.9770),
+    ("برج إن سول", "kr", "N_Seoul_Tower_at_night.jpg", 37.5512, 126.9882),
+    ("مدينة ماتشو بيتشو", "pe", "Machu_Picchu,_Peru.jpg", -13.1631, -72.5450),
+    ("تماثيل جزيرة القيامة", "cl", "Moai_at_Rano_Raraku,_Easter_Island.jpg", -27.1258, -109.2767),
+    ("شلالات إجوازو", "ar", "Iguazu_Falls_from_the_air.jpg", -25.6953, -54.4367),
+    ("مبنى الكابيتول", "us", "United_States_Capitol_west_front_edit2.jpg", 38.8899, -77.0091),
+    ("جسر البوابة الذهبية", "us", "Golden_Gate_Bridge_2018.jpg", 37.8199, -122.4783),
+    ("جراند كانيون", "us", "Grand_Canyon_view_from_Pima_Point_2010.jpg", 36.0544, -112.1401),
+    ("جبل راشمور", "us", "Mount_Rushmore_detail_view.jpg", 43.8791, -103.4591),
+    ("شلالات نياجرا", "ca", "Niagara_Falls_from_above.jpg", 43.0962, -79.0377),
+    ("برج سي إن", "ca", "CN_Tower_from_northwest.jpg", 43.6426, -79.3871),
+    ("معبد تشيتشن إيتزا", "mx", "Chichen_Itza_3.jpg", 20.6843, -88.5678),
+    ("معبد الشمس في كوسكو", "pe", "Qorikancha_Cusco_Peru.jpg", -13.5186, -71.9769),
+    ("تمثال موآي", "cl", "Moai_Rano_raraku.jpg", -27.1258, -109.2767),
+    ("مسرح أمازوناس", "br", "Teatro_Amazonas_Manaus_Brazil.jpg", -3.1303, -60.0233),
+    ("شاطئ كوباكابانا", "br", "Copacabana_beach_Rio_de_Janeiro.jpg", -22.9711, -43.1822),
+    ("قصر الثقافة والعلوم", "pl", "Palace_of_Culture_and_Science_Warsaw.jpg", 52.2317, 21.0062),
+    ("قلعة فافل", "pl", "Wawel_Castle_Krakow.jpg", 50.0540, 19.9352),
+    ("قلعة بران", "ro", "Bran_Castle_Timisoara.jpg", 45.5150, 25.3672),
+    ("كاتدرائية ألكسندر نيفسكي", "bg", "Alexander_Nevsky_Cathedral_Sofia.jpg", 42.6959, 23.3329),
+    ("معبد الكرنك", "eg", "Karnak_Temple_Complex_2.jpg", 25.7188, 32.6573),
+    ("معبد أبو سمبل", "eg", "Abu_Simbel_Temple,_Egypt.jpg", 22.3372, 31.6258),
+    ("مكتبة الإسكندرية", "eg", "Bibliotheca_Alexandrina.jpg", 31.2089, 29.9092),
+    ("قلعة قايتباي", "eg", "Citadel_of_Qaitbay_Alexandria.jpg", 31.2135, 29.8853),
+    ("أهرامات الجيزة", "eg", "Giza_pyramid_complex.jpg", 29.9792, 31.1342),
+    ("مسجد الشيخ زايد", "ae", "Sheikh_Zayed_Grand_Mosque_Abu_Dhabi.jpg", 24.4128, 54.4749),
+    ("برج العرب", "ae", "Burj_Al_Arab,_Dubai,_United_Arab_Emirates.jpg", 25.1412, 55.1853),
+    ("متحف المستقبل", "ae", "Museum_of_the_Future_Dubai.jpg", 25.2192, 55.2828),
+    ("المسجد الأزرق", "tr", "Blue_Mosque_Istanbul_Turkey.jpg", 41.0054, 28.9768),
+    ("كابادوكيا", "tr", "Cappadocia_hot_air_balloon_flight.jpg", 38.6431, 34.8289),
+    ("مكتبة سيلسوس", "tr", "Library_of_Celsus_Ephesus.jpg", 37.9390, 27.3410),
+    ("قصر طوب قابي", "tr", "Topkapi_Palace_Istanbul_Turkey.jpg", 41.0115, 28.9833),
+    ("مسجد السلطان أحمد", "tr", "Sultan_Ahmed_Mosque_Istanbul.jpg", 41.0054, 28.9768),
+    ("قلعة حلب", "sy", "Citadel_of_Aleppo_Syria.jpg", 36.1992, 37.1627),
+    ("مدينة بعلبك الأثرية", "lb", "Baalbek_Temple_of_Bacchus.jpg", 34.0069, 36.2039),
+    ("مدينة البتراء الوردية", "jo", "Petra_Jordan_BW_21.JPG", 30.3285, 35.4444),
+    ("قصر الحمراء في غرناطة", "es", "Alhambra_Granada_Spain.jpg", 37.1760, -3.5881),
+    ("مسجد الكتبية", "ma", "Koutoubia_Mosque_Marrakech.jpg", 31.6238, -7.9936),
+    ("جامع الفنا", "ma", "Jemaa_el-Fnaa_Marrakech_Morocco.jpg", 31.6258, -7.9892),
+    ("معبد أبو سمبل الكبير", "eg", "Abu_Simbel_Temple_Egypt.jpg", 22.3372, 31.6258),
+    ("جبل الطاولة في كيب تاون", "za", "Table_Mountain_from_Blue_Train.jpg", -33.9628, 18.4098),
+    ("شلالات فيكتوريا", "zw", "Victoria_Falls_from_the_air.jpg", -17.9243, 25.8572),
+    ("مركز لوتس في دلهي", "in", "Lotus_Temple_Delhi_India.jpg", 28.5535, 77.2588),
+    ("بوابة الهند في مومباي", "in", "Gateway_of_India_Mumbai.jpg", 18.9220, 72.8347),
+    ("المدينة المحرمة", "cn", "Forbidden_City_Beijing_China.jpg", 39.9163, 116.3972),
+    ("جيش التيراكوتا", "cn", "Terracotta_Army_Pit_1.jpg", 34.3841, 109.2785),
+    ("برج كانتون", "cn", "Canton_Tower_Guangzhou.jpg", 23.1066, 113.3245),
+    ("حدائق الخليج", "sg", "Gardens_by_the_Bay_Supertree_Grove.jpg", 1.2816, 103.8636),
+    ("فندق مارينا باي ساندز", "sg", "Marina_Bay_Sands_in_the_evening_-_201agext.jpg", 1.2834, 103.8607),
+    ("برجا بتروناس", "my", "Petronas_Twin_Towers_at_night.jpg", 3.1579, 101.7116),
+    ("معبد وات آرون", "th", "Wat_Arun_Bangkok_Thailand.jpg", 13.7437, 100.4889),
+    ("خليج هالونج", "vn", "Ha_Long_Bay_in_Vietnam.jpg", 20.9101, 107.1839),
+    ("مدرجات الأرز في بالي", "id", "Tegallalang_Rice_Terrace_Bali.jpg", -8.4312, 115.2792),
+    ("برج ماكاو", "mo", "Macau_Tower_2007.jpg", 22.1790, 113.5360),
+    ("معبد شويداغون", "mm", "Shwedagon_Pagoda_from_Singuttara_Hill.jpg", 16.7983, 96.1497),
+    ("معبد باغان", "mm", "Bagan_Myanmar_Thousands_of_Pagodas.jpg", 21.1717, 94.8585),
+    ("معبد بوروبودور", "id", "Borobudur-Nothwest-view.jpg", -7.6079, 110.2038),
+    ("دار أوبرا سيدني من الميناء", "au", "Sydney_Opera_House_Sails.jpg", -33.8568, 151.2153),
+    ("جسر ميناء سيدني", "au", "Sydney_Harbour_Bridge_from_Circular_Quay.jpg", -33.8523, 151.2108),
+    ("أولورو", "au", "Uluru_Australia.jpg", -25.3444, 131.0369),
+    ("مبنى البرلمان في كانبيرا", "au", "Australian_Parliament_House_Canberra.jpg", -35.3081, 149.1245),
+    ("برج سكاي تاور", "nz", "Sky_Tower_Auckland_New_Zealand.jpg", -36.8485, 174.7622),
+    ("بحيرة تيكابو", "nz", "Lake_Tekapo_New_Zealand.jpg", -44.0047, 170.4770),
+)
+PLACES = PLACES + tuple(
+    (name, iso, f"https://commons.wikimedia.org/wiki/Special:FilePath/{filename}?width=960", lat, lon)
+    for name, iso, filename, lat, lon in _EXTRA_PLACES
+)
+# دول/أقاليم ظهرت في قائمة المعالم الموسعة ولم تكن ضمن قائمة الأعلام الأصلية.
+COUNTRIES.update({
+    "ba": ("البوسنة والهرسك", "Bosnia and Herzegovina", ("البوسنه", "bosnia", "bosnia and herzegovina")),
+    "bg": ("بلغاريا", "Bulgaria", ("بلغاريا", "bulgaria")),
+    "hr": ("كرواتيا", "Croatia", ("كرواتيا", "croatia")),
+    "hu": ("المجر", "Hungary", ("هنغاريا", "hungary")),
+    "is": ("آيسلندا", "Iceland", ("ايسلندا", "island")),
+    "mm": ("ميانمار", "Myanmar", ("بورما", "myanmar", "burma")),
+    "mo": ("ماكاو", "Macau", ("مكاو", "macau")),
+    "ro": ("رومانيا", "Romania", ("رومانيا", "romania")),
+    "sg": ("سنغافورة", "Singapore", ("سنغافوره", "singapore")),
+    "zw": ("زيمبابوي", "Zimbabwe", ("زيمبابوي", "zimbabwe")),
+})
+
+
+class GeoRound:
+    """One geography round in one chat."""
+
+    __slots__ = ("round_id", "chat_id", "mode", "answer", "place", "photo_url", "started_at", "task")
+
+    def __init__(self, round_id: int, chat_id: int, mode: str, answer: str,
+                 place: Optional[Tuple[str, str, str, float, float]], photo_url: str) -> None:
+        self.round_id = round_id
+        self.chat_id = chat_id
+        self.mode = mode
+        self.answer = answer
+        self.place = place
+        self.photo_url = photo_url
+        self.started_at = time.monotonic()
+        self.task: Optional[object] = None
+
+
+_geo_rounds: Dict[int, GeoRound] = {}
+_geo_last: "OrderedDict[int, str]" = OrderedDict()   # chat -> the last answer, no repeats back to back
+_geo_counter = 0
+
+
+def geo_next_id() -> int:
+    global _geo_counter
+    _geo_counter += 1
+    return _geo_counter
+
+
+def geo_clear(chat_id: int) -> None:
+    round_ = _geo_rounds.pop(chat_id, None)
+    if round_ is None:
+        return
+    task = round_.task
+    if task is None:
+        return
+    try:
+        if task is asyncio.current_task():
+            return
+    except RuntimeError:
+        pass
+    try:
+        task.cancel()
+    except Exception:  # noqa: BLE001 - a cancelled timer must never break a command
+        pass
+
+
+def geo_get(chat_id: int) -> Optional[GeoRound]:
+    round_ = _geo_rounds.get(chat_id)
+    if round_ is None:
+        return None
+    if time.monotonic() - round_.started_at > GEO_ROUND_SECONDS + 60:
+        geo_clear(chat_id)          # a timer that never fired: drop the stale round
+        return None
+    return round_
+
+
+def geo_country(iso: str) -> Tuple[str, str]:
+    entry = COUNTRIES.get(iso)
+    if entry is None:
+        return iso.upper(), iso.upper()
+    return entry[0], entry[1]
+
+
+def geo_answers(iso: str) -> Tuple[str, ...]:
+    entry = COUNTRIES.get(iso)
+    if entry is None:
+        return ()
+    ar, en, aliases = entry
+    names = (ar, en) + tuple(aliases)
+    return tuple(normalize_arabic(name) for name in names if name)
+
+
+def geo_matches(text: str, iso: str) -> bool:
+    """Arabic or English, folded spellings, and the short aliases per country."""
+    norm = normalize_arabic(text)
+    if not norm:
+        return False
+    answers = geo_answers(iso)
+    if norm in answers:
+        return True
+    if len(norm.split()) <= 4:
+        for answer in answers:
+            if len(answer) >= 3 and re.search(rf"(?<!\w){re.escape(answer)}(?!\w)", norm):
+                return True
+    return False
+
+
+def geo_pick(chat_id: int, mode: str) -> Tuple[str, Optional[Tuple[str, str, str, float, float]], str]:
+    """A country (flags) or a landmark (places), never the same one twice in a row."""
+    last = _geo_last.get(chat_id)
+    if mode == "flags":
+        codes = [code for code in COUNTRIES if f"flags:{code}" != last] or list(COUNTRIES)
+        iso = random.choice(codes)
+        place = None
+        photo_url = GEO_FLAG_URL.format(code=iso)
+        last_key = f"flags:{iso}"
+    else:
+        choices = [item for item in PLACES if f"places:{item[0]}" != last] or list(PLACES)
+        place = random.choice(choices)
+        iso = place[1]
+        photo_url = place[2]
+        last_key = f"places:{place[0]}"
+    _geo_last[chat_id] = last_key
+    _geo_last.move_to_end(chat_id)
+    while len(_geo_last) > MAX_TRACKED_CHATS:
+        _geo_last.popitem(last=False)
+    return iso, place, photo_url
+
+
+async def geo_send_photo(bot, chat_id: int, url: str, caption: str) -> Optional[int]:
+    """Send the picture as bytes when we can download it, else let Telegram fetch the url."""
+    data = b""
+    try:
+        async with httpx.AsyncClient(
+            timeout=GEO_IMAGE_TIMEOUT,
+            follow_redirects=True,
+            headers={"User-Agent": GEO_USER_AGENT},
+        ) as client:
+            response = await client.get(url)
+            if response.status_code == 200 and response.content:
+                data = response.content
+            else:
+                log.info("geo: image answered %s, sending the url instead", response.status_code)
+    except Exception as exc:  # noqa: BLE001 - Telegram can still fetch the url itself
+        log.info("geo: could not download the image (%s), sending the url instead", exc)
+    try:
+        sent = await bot.send_photo(chat_id, photo=data or url, caption=caption)
+    except TelegramError as exc:
+        log.warning("geo: could not send the photo: %s", exc)
+        return None
+    return getattr(sent, "message_id", None)
+
+
+def geo_answer_lines(round_: GeoRound) -> List[str]:
+    country, english = geo_country(round_.answer)
+    lines: List[str] = []
+    if round_.place is not None:
+        lines.append(f"📍 {round_.place[0]}")
+    lines.append(f"الإجابة: {country} — {english}")
+    if round_.place is not None:
+        lines.append(GEO_MAP_URL.format(lat=round_.place[3], lon=round_.place[4]))
+    return lines
+
+
+async def geo_handle_guess(round_: GeoRound, message, text: str, user) -> bool:
+    """A correct answer wins the point; a wrong one changes nothing and ends nothing."""
+    if not geo_matches(text, round_.answer):
+        return False
+    name = display_name(user)
+    total = geo_award(round_.chat_id, user.id, name, GEO_POINTS_CORRECT)
+    geo_clear(round_.chat_id)
+    lines = [f"🎉 {name} جابها!"]
+    lines.extend(geo_answer_lines(round_))
+    lines.append(f"معاك {total} نقطة في الجغرافيا.")
+    try:
+        await message.reply_text("\n".join(lines))
+    except TelegramError as exc:
+        log.warning("geo: could not post the winner: %s", exc)
+    return True
+
+
+async def geo_timeout(bot, chat_id: int, round_id: int) -> None:
+    """Time is up: the answer comes out, nobody scores."""
+    try:
+        await asyncio.sleep(GEO_ROUND_SECONDS)
+    except asyncio.CancelledError:
+        return
+    round_ = _geo_rounds.get(chat_id)
+    if round_ is None or round_.round_id != round_id:
+        return
+    geo_clear(chat_id)
+    lines = ["الوقت خلص ⏱ محدش جابها."]
+    lines.extend(geo_answer_lines(round_))
+    try:
+        sent = await bot.send_message(chat_id, "\n".join(lines))
+        getattr(sent, "message_id", None)
+    except TelegramError as exc:
+        log.warning("geo: could not post the answer: %s", exc)
+
+
+async def geo_start(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+    if geo_get(chat.id) is not None:
+        await _safe_reply(message, "فيه جولة جغرافيا شغالة دلوقتي. خلصوها الأول.")
+        return
+    if spy_get(chat.id) is not None:
+        await _safe_reply(message, "فيه جولة جاسوس شغالة. خلصوها الأول وبعدها نلعب جغرافيا.")
+        return
+    state = get_state(chat.id)
+    if state.board is not None and not state.board.is_game_over():
+        await _safe_reply(message, "فيه جيم شطرنج شغال. خلصوه الأول وبعدها نلعب جغرافيا.")
+        return
+    iso, place, photo_url = geo_pick(chat.id, mode)
+    if mode == "flags":
+        caption = (
+            "🌍 علم أي بلد ده؟\n"
+            "اكتبوا اسم البلد. أول واحد يجيبها بياخد نقطة.\n"
+            f"معاكم {GEO_ROUND_SECONDS} ثانية."
+        )
+    else:
+        caption = (
+            "📍 المكان ده في أي بلد؟\n"
+            "اكتبوا اسم البلد. أول واحد يجيبها بياخد نقطة.\n"
+            f"معاكم {GEO_ROUND_SECONDS} ثانية."
+        )
+    if not await geo_send_photo(context.bot, chat.id, photo_url, caption):
+        await _safe_reply(message, "مش قادر أنزّل الصورة دلوقتي. جرّبوا تاني بعد شوية.")
+        return
+    round_ = GeoRound(geo_next_id(), chat.id, mode, iso, place, photo_url)
+    _geo_rounds[chat.id] = round_
+    while len(_geo_rounds) > MAX_TRACKED_CHATS:
+        geo_clear(next(iter(_geo_rounds)))
+    round_.task = asyncio.create_task(geo_timeout(context.bot, chat.id, round_.round_id))
+
+
+def geo_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🏳️ خمن العلم", callback_data="geo:flags"),
+         InlineKeyboardButton("📍 خمن المكان", callback_data="geo:places")],
+        [InlineKeyboardButton("🏆 ترتيب النقاط", callback_data="geo:top")],
+    ])
+
+
+async def cmd_geo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    await message.reply_text(
+        "🌍 *تحدي الجغرافيا*\n\nاختار نوع التحدي:\n"
+        f"🏳️ الأعلام: {len(COUNTRIES)} علم\n"
+        f"📍 الأماكن والمعالم: {len(PLACES)} مكان\n\n"
+        f"أول إجابة صحيحة تكسب {GEO_POINTS_CORRECT} نقطة، والوقت {GEO_ROUND_SECONDS} ثانية.",
+        reply_markup=geo_menu_keyboard(), parse_mode="Markdown",
+    )
+
+
+async def on_geo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    action = (query.data or "").split(":", 1)[-1]
+    if action == "top":
+        await query.answer()
+        await query.message.reply_text(spy_top_text(query.message.chat_id))
+        return
+    if action not in ("flags", "places"):
+        await query.answer("اختيار غير معروف", show_alert=True)
+        return
+    await query.answer()
+    await geo_start(update, context, action)
+
+
+async def cmd_flags(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await geo_start(update, context, "flags")
+
+
+async def cmd_places(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await geo_start(update, context, "places")
 
 
 class SpyRound:
@@ -1792,10 +2503,11 @@ def spy_vote_keyboard(round_: SpyRound) -> "InlineKeyboardMarkup":
     return InlineKeyboardMarkup(rows)
 
 
-def spy_board(chat_id: int) -> Dict[str, Dict[int, object]]:
+def spy_board(chat_id: int) -> Dict[str, object]:
+    """One board per chat, with a column per game so /me can split them."""
     board = _spy_scores.get(chat_id)
     if board is None:
-        board = {"points": {}, "names": {}}
+        board = {"points": {"spy": {}, "geo": {}}, "names": {}}
         _spy_scores[chat_id] = board
         while len(_spy_scores) > MAX_TRACKED_CHATS:
             _spy_scores.popitem(last=False)
@@ -1803,26 +2515,52 @@ def spy_board(chat_id: int) -> Dict[str, Dict[int, object]]:
     return board
 
 
-def spy_award(chat_id: int, user_id: int, name: str, points: int) -> int:
-    """Add points for one person in one chat, and return their new total."""
+def score_award(chat_id: int, game: str, user_id: int, name: str, points: int) -> int:
+    """Add points for one person in one chat in one game, and return that game's total."""
     board = spy_board(chat_id)
-    board["points"][user_id] = int(board["points"].get(user_id, 0)) + points
+    points_map = board["points"].setdefault(game, {})
+    points_map[user_id] = int(points_map.get(user_id, 0)) + points
     if name:
         board["names"][user_id] = name
-    return int(board["points"][user_id])
+    return int(points_map[user_id])
+
+
+def game_points(chat_id: int, game: str, user_id: int) -> int:
+    board = _spy_scores.get(chat_id) or {}
+    return int((board.get("points") or {}).get(game, {}).get(user_id, 0))
+
+
+def spy_award(chat_id: int, user_id: int, name: str, points: int) -> int:
+    return score_award(chat_id, "spy", user_id, name, points)
+
+
+def geo_award(chat_id: int, user_id: int, name: str, points: int) -> int:
+    return score_award(chat_id, "geo", user_id, name, points)
 
 
 def spy_points_of(chat_id: int, user_id: int) -> int:
-    return int(_spy_scores.get(chat_id, {}).get("points", {}).get(user_id, 0))
+    return game_points(chat_id, "spy", user_id)
+
+
+def geo_points_of(chat_id: int, user_id: int) -> int:
+    return game_points(chat_id, "geo", user_id)
+
+
+def total_points_of(chat_id: int, user_id: int) -> int:
+    return spy_points_of(chat_id, user_id) + geo_points_of(chat_id, user_id)
 
 
 def spy_top_text(chat_id: int) -> str:
-    board = _spy_scores.get(chat_id) or {"points": {}, "names": {}}
-    points = board["points"]
-    if not points:
+    board = _spy_scores.get(chat_id) or {}
+    names = board.get("names") or {}
+    totals: Dict[int, int] = {}
+    for game_points_map in (board.get("points") or {}).values():
+        for user_id, score in game_points_map.items():
+            totals[user_id] = totals.get(user_id, 0) + int(score)
+    totals = {user_id: score for user_id, score in totals.items() if score > 0}
+    if not totals:
         return "لسه محدش خد نقط. اكتبوا /spy وابدأوا، وأول ما حد يكسب هتلاقيه هنا."
-    names = board["names"]
-    rows = sorted(points.items(), key=lambda item: (-int(item[1]), str(names.get(item[0], ""))))
+    rows = sorted(totals.items(), key=lambda item: (-int(item[1]), str(names.get(item[0], ""))))
     lines = ["ترتيب النقط في الجروب:"]
     for place, (user_id, score) in enumerate(rows[:SPY_TOP_LIMIT], 1):
         lines.append(f"{place}. {names.get(user_id, '؟')} — {score}")
@@ -1831,10 +2569,15 @@ def spy_top_text(chat_id: int) -> str:
 
 def spy_my_text(chat_id: int, user) -> str:
     name = display_name(user)
-    points = spy_points_of(chat_id, user.id)
-    if points <= 0:
+    spy_points = spy_points_of(chat_id, user.id)
+    geo_points = geo_points_of(chat_id, user.id)
+    total = spy_points + geo_points
+    if total <= 0:
         return f"يا {name}، لسه معندكش نقط. الجولة الجاية بتاعتك 💪"
-    return f"يا {name}، معاك {points} نقطة."
+    return (
+        f"يا {name}، معاك {total} نقطة.\n"
+        f"الجاسوس: {spy_points} · الجغرافيا: {geo_points}"
+    )
 
 
 def spy_vote_counts(round_: SpyRound) -> Dict[int, int]:
@@ -1963,6 +2706,9 @@ async def cmd_spy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         await _safe_reply(message, f"اللعبة دي للجروبات، ومحتاجة {SPY_MIN_PLAYERS} لاعبين على الأقل.")
+        return
+    if geo_get(chat.id) is not None:
+        await _safe_reply(message, "فيه جولة جغرافيا شغالة. خلصوها الأول وبعدها نلعب جاسوس.")
         return
     existing = spy_get(chat.id)
     if existing is not None and not existing.finished:
@@ -2439,7 +3185,14 @@ async def cmd_reveal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if round_.poll_id:
         _spy_polls.pop(round_.poll_id, None)     # the poll is closed, late answers stop counting
     awarded = spy_score_round(round_)
-    await _safe_reply(message, spy_result_text(round_, awarded))
+    result = spy_result_text(round_, awarded)
+    if spy_group_won(round_):
+        extra = reaction_line(chat.id, WIN_LINES, WIN_CHANCE)          # the group got him
+    else:
+        extra = reaction_line(chat.id, FRUSTRATION_LINES, FRUSTRATION_CHANCE)   # he got away
+    if extra:
+        result += "\n" + extra
+    await _safe_reply(message, result)
     round_.finished = True
     await spy_post_guess(context.bot, chat.id, round_)
     round_.guess_task = asyncio.create_task(
@@ -2452,6 +3205,10 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
     if chat is None or message is None or user is None:
+        return
+    if geo_get(chat.id) is not None:
+        geo_clear(chat.id)
+        await _safe_reply(message, "قفلت جولة الجغرافيا. اكتبوا /flags أو /places لجولة جديدة.")
         return
     round_ = spy_get(chat.id)
     if round_ is None:
@@ -2498,6 +3255,9 @@ async def post_init(app: Application) -> None:
                 ("stop", "الغي جولة الجاسوس (للبادي)"),
                 ("word", "كلمتك في مين الجاسوس"),
                 ("next", "الدور على مين يسأل مين"),
+                ("geo", "قائمة ألعاب الجغرافيا"),
+                ("flags", "علم أي بلد؟"),
+                ("places", "مكان ده في أي بلد؟"),
                 ("top", "ترتيب النقط في الجروب"),
                 ("me", "نقطك انت"),
             ]
@@ -2525,10 +3285,14 @@ def build_application() -> Application:
     app.add_handler(CommandHandler(["reveal"], cmd_reveal))
     app.add_handler(CommandHandler(["stop"], cmd_stop))
     app.add_handler(CommandHandler(["word", "kalimti"], cmd_word))
+    app.add_handler(CommandHandler(["geo", "geography"], cmd_geo))
+    app.add_handler(CommandHandler(["flags"], cmd_flags))
+    app.add_handler(CommandHandler(["places"], cmd_places))
     app.add_handler(CommandHandler(["next"], cmd_next))
     app.add_handler(CommandHandler(["top"], cmd_top))
     app.add_handler(CommandHandler(["me"], cmd_me))
     app.add_handler(CallbackQueryHandler(on_spy_callback, pattern=r"^spy:"))
+    app.add_handler(CallbackQueryHandler(on_geo_callback, pattern=r"^geo:"))
     app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
