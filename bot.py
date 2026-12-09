@@ -11,6 +11,7 @@ BOT_TOKEN               required   token from @BotFather
 GEMINI_API_KEY          required   key from https://aistudio.google.com/apikey
 GEMINI_MODEL            optional   default: gemini-3.8-flash
 GEMINI_FALLBACK_MODELS  optional   comma separated, tried in order if the main model fails
+CHESS_ENGINE_DEPTH      optional   default: 12 (Stockfish depth, 1-16)
 LOG_LEVEL               optional   default: INFO
 
 Nothing secret is stored in this file. Locally you can put the two secrets in a
@@ -25,11 +26,13 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
+from html import escape
 from collections import OrderedDict, deque
 from typing import Deque, Dict, List, Optional
 
@@ -62,6 +65,16 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - only on a broken install
     sys.stderr.write(
         "\n[!] google-genai is not installed.\n"
+        "    Run: pip install -r requirements.txt\n\n"
+    )
+    raise SystemExit(1)
+
+try:
+    import chess
+    import httpx
+except ModuleNotFoundError:  # pragma: no cover - only on a broken install
+    sys.stderr.write(
+        "\n[!] python-chess / httpx are not installed.\n"
         "    Run: pip install -r requirements.txt\n\n"
     )
     raise SystemExit(1)
@@ -126,6 +139,19 @@ MAX_CONCURRENT_GEMINI = 3
 MAX_OUTPUT_TOKENS = 2048      # headroom: thinking tokens count against this cap
                               # (a tiny cap truncates the answer on thinking models)
 
+# ---- chess engine (free public Stockfish over HTTPS, nothing to install) ----
+CHESSVOX_URL = "https://chessvox.com/api/v1/best-move"
+STOCKFISH_ONLINE_URL = "https://stockfish.online/api/s/v2.php"
+LICHESS_CLOUD_URL = "https://lichess.org/api/cloud-eval"
+try:
+    ENGINE_DEPTH = max(1, min(16, int(os.environ.get("CHESS_ENGINE_DEPTH", "12"))))
+except ValueError:
+    ENGINE_DEPTH = 12
+ENGINE_TIMEOUT = 20.0
+MOVE_PREFIXES = (
+    "العبلي", "العب", "العبي", "حرك", "حركي", "نقلة", "play", "move", "go", "أنا",
+)
+
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -170,10 +196,15 @@ SYSTEM_PROMPT = """\
 # Per-chat state: short memory, rate limit, duplicate guard (all in RAM)
 # --------------------------------------------------------------------------- #
 class ChatState:
-    __slots__ = ("history", "reply_times", "last_hash", "last_hash_at", "last_notice_at")
+    __slots__ = (
+        "history", "reply_times", "last_hash", "last_hash_at", "last_notice_at",
+        "board", "thinking",
+    )
 
     def __init__(self) -> None:
         self.history: Deque[Dict[str, str]] = deque(maxlen=MAX_MEMORY_MESSAGES)
+        self.board: Optional["chess.Board"] = None   # live game for this chat
+        self.thinking: bool = False                  # engine is moving
         self.reply_times: Deque[float] = deque(maxlen=RATE_LIMIT_REPLIES + 1)
         self.last_hash: Optional[str] = None
         self.last_hash_at: float = 0.0
@@ -273,9 +304,11 @@ def build_contents(state: ChatState) -> List["genai_types.Content"]:
 _thinking_blocked: set = set()
 
 
-def make_config(model: str, use_thinking: bool) -> "genai_types.GenerateContentConfig":
+def make_config(
+    model: str, use_thinking: bool, extra_system: str = ""
+) -> "genai_types.GenerateContentConfig":
     options = {
-        "system_instruction": SYSTEM_PROMPT,
+        "system_instruction": SYSTEM_PROMPT + extra_system,
         "temperature": 0.9,
         "top_p": 0.95,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
@@ -293,12 +326,12 @@ def _looks_like_config_error(exc: BaseException) -> bool:
     return "thinking" in text or "invalid_argument" in text or "invalid argument" in text
 
 
-async def generate_reply(contents: List["genai_types.Content"]) -> str:
+async def generate_reply(contents: List["genai_types.Content"], extra_system: str = "") -> str:
     client = gemini_client()
     last_error: Optional[BaseException] = None
     for model in model_candidates():
         for use_thinking in (True, False):
-            config = make_config(model, use_thinking)
+            config = make_config(model, use_thinking, extra_system)
             try:
                 async with _gemini_slots:
                     response = await asyncio.wait_for(
@@ -394,6 +427,215 @@ def clean_reply(text: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Chess: board rendering, move parsing, engine over HTTPS
+# --------------------------------------------------------------------------- #
+PIECE_GLYPHS = {
+    "P": "♙", "N": "♘", "B": "♗", "R": "♖", "Q": "♕", "K": "♔",
+    "p": "♟", "n": "♞", "b": "♝", "r": "♜", "q": "♛", "k": "♚",
+}
+
+
+def render_board(board: "chess.Board") -> str:
+    """Monospace-friendly board: one row per rank, files under it."""
+    lines: List[str] = []
+    for rank in range(8, 0, -1):
+        cells = []
+        for file_index in range(8):
+            piece = board.piece_at(chess.square(file_index, rank - 1))
+            cells.append(PIECE_GLYPHS[piece.symbol()] if piece else "·")
+        lines.append(f"{rank} " + " ".join(cells))
+    lines.append("  a b c d e f g h")
+    return "\n".join(lines)
+
+
+def parse_move(board: "chess.Board", text: str) -> Optional["chess.Move"]:
+    """Turn what a member typed into a legal move, or None.
+
+    Accepts SAN (Nf3, exd5, O-O), UCI (e2e4, e7e8q) and a leading word such as
+    "العب" or "move".
+    """
+    candidate = (text or "").strip()
+    lowered = candidate.lower()
+    for prefix in MOVE_PREFIXES:
+        if lowered.startswith(prefix):
+            candidate = candidate[len(prefix) :].strip()
+            break
+    candidate = candidate.strip(" .،,:-!؟?\u200f")
+    if not candidate or len(candidate) > 10:
+        return None
+
+    attempts = [candidate]
+    if candidate.islower() or candidate.isupper():
+        swapped = candidate.swapcase()
+        if swapped != candidate:
+            attempts.append(swapped)
+
+    for attempt in attempts:
+        try:
+            move = board.parse_san(attempt)
+        except Exception:  # noqa: BLE001 - not SAN, try UCI next
+            move = None
+        if move is not None and move in board.legal_moves:
+            return move
+        compact = attempt.replace("-", "").replace(" ", "").lower()
+        if 4 <= len(compact) <= 5 and compact[0] in "abcdefgh" and compact[1] in "12345678":
+            try:
+                move = board.parse_uci(compact)
+            except Exception:  # noqa: BLE001 - not UCI either
+                move = None
+            if move is not None and move in board.legal_moves:
+                return move
+    return None
+
+
+def _coerce_engine_move(board: "chess.Board", raw) -> Optional["chess.Move"]:
+    """Accept a UCI move, a UCI string with 'bestmove ...' around it, or SAN.
+
+    Anything that is not a legal move in this position is rejected.
+    """
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if text.lower().startswith("bestmove"):
+        parts = text.split()
+        text = parts[1] if len(parts) > 1 else ""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        move = chess.Move.from_uci(text.lower())
+        if move in board.legal_moves:
+            return move
+    except Exception:  # noqa: BLE001 - try SAN
+        pass
+    try:
+        move = board.parse_san(text)
+        if move in board.legal_moves:
+            return move
+    except Exception:  # noqa: BLE001 - give up, caller tries the next engine
+        pass
+    return None
+
+
+async def _chessvox_move(board: "chess.Board") -> Optional[str]:
+    async with httpx.AsyncClient(timeout=ENGINE_TIMEOUT) as client:
+        response = await client.get(CHESSVOX_URL, params={"fen": board.fen(), "depth": ENGINE_DEPTH})
+        response.raise_for_status()
+        payload = response.json()
+    best = payload.get("bestMove") or {}
+    return best.get("uci") or best.get("san")
+
+
+async def _stockfish_online_move(board: "chess.Board") -> Optional[str]:
+    async with httpx.AsyncClient(timeout=ENGINE_TIMEOUT) as client:
+        response = await client.get(
+            STOCKFISH_ONLINE_URL, params={"fen": board.fen(), "depth": min(ENGINE_DEPTH, 15)}
+        )
+        response.raise_for_status()
+        payload = response.json()
+    if not payload.get("success"):
+        raise RuntimeError(str(payload.get("data") or "stockfish.online refused the position"))
+    return payload.get("bestmove")
+
+
+async def _lichess_cloud_move(board: "chess.Board") -> Optional[str]:
+    async with httpx.AsyncClient(timeout=ENGINE_TIMEOUT) as client:
+        response = await client.get(LICHESS_CLOUD_URL, params={"fen": board.fen(), "multiPv": 1})
+        if response.status_code == 404:
+            raise RuntimeError("no cloud evaluation for this position")
+        response.raise_for_status()
+        payload = response.json()
+    pvs = payload.get("pvs") or []
+    if not pvs:
+        raise RuntimeError("empty cloud evaluation")
+    return (pvs[0].get("moves") or "").split(" ")[0]
+
+
+ENGINES = (
+    ("ChessVox", _chessvox_move),
+    ("stockfish.online", _stockfish_online_move),
+    ("lichess cloud", _lichess_cloud_move),
+)
+
+
+async def engine_best_move(board: "chess.Board"):
+    """First engine that answers with a legal move wins; second endpoint is the fallback."""
+    for name, fetch in ENGINES:
+        try:
+            raw = await fetch(board)
+        except Exception as exc:  # noqa: BLE001 - try the next engine
+            log.warning("engine %s failed: %s", name, exc)
+            continue
+        move = _coerce_engine_move(board, raw)
+        if move is not None:
+            log.info("engine %s played %s", name, move.uci())
+            return move, name
+        log.warning("engine %s returned an illegal move: %r", name, raw)
+    return None, ""
+
+
+def result_text(board: "chess.Board") -> str:
+    outcome = board.outcome()
+    if outcome is None:
+        return ""
+    if outcome.winner is None:
+        return "تعادل."
+    if outcome.winner == chess.BLACK:
+        return "كش مات عليك، أنا كسبت الجيم ده."
+    return "كش مات! كسبتني، جامد والله."
+
+
+def describe_position(board: "chess.Board") -> str:
+    side = "الأبيض" if board.turn == chess.WHITE else "الأسود"
+    return f"FEN: {board.fen()} (الدور لـ {side}، النقلة رقم {board.fullmove_number})"
+
+
+async def _safe_reply(message, text: str, parse_mode: Optional[str] = None) -> None:
+    try:
+        await message.reply_text(text, parse_mode=parse_mode)
+    except TelegramError as exc:
+        log.warning("could not send reply: %s", exc)
+
+
+async def send_board(message, board: "chess.Board", note: str = "") -> None:
+    body = f"<pre>{escape(render_board(board))}</pre>"
+    if note:
+        body = f"{body}\n{escape(note)}"
+    await _safe_reply(message, body, parse_mode="HTML")
+
+
+async def play_human_move(message, context, state: ChatState, board: "chess.Board", move) -> None:
+    human_san = board.san(move)
+    board.push(move)
+    if board.is_game_over():
+        await send_board(message, board, f"نقلتك {human_san}. {result_text(board)}")
+        return
+
+    engine_note = ""
+    state.thinking = True
+    try:
+        try:
+            await context.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+        except TelegramError:
+            pass
+        engine_move, _name = await engine_best_move(board)
+        if engine_move is None:
+            engine_move = random.choice(list(board.legal_moves))
+            engine_note = " المحرك وقع دلوقتي، فاخترت نقلة عشوائية."
+            log.warning("chat %s: no engine move, played a random legal move", message.chat.id)
+        bot_san = board.san(engine_move)
+        board.push(engine_move)
+    finally:
+        state.thinking = False
+
+    note = f"نقلتك {human_san}. لعبت {bot_san}.{engine_note}"
+    tail = result_text(board)
+    if tail:
+        note = f"{note} {tail}"
+    await send_board(message, board, note)
+
+
+# --------------------------------------------------------------------------- #
 # Handlers
 # --------------------------------------------------------------------------- #
 def help_text(mention: str) -> str:
@@ -406,6 +648,11 @@ def help_text(mention: str) -> str:
         "أوامر:\n"
         "/help — الرسالة دي\n"
         "/reset — أنسى الكلام اللي فات وأبدأ معاك من جديد\n\n"
+        "الشطرنج:\n"
+        "/chess — نبدأ جيم، انت الأبيض وأنا الأسود\n"
+        "/board — اللوحة الحالية\n"
+        "/resign — تسيب الجيم\n"
+        "وانت بتلعب مش محتاج تناديني: ابعت النقلة لوحدها زي e4 أو Nf3.\n\n"
         "مش برد على كل رسالة، بس لما تناديني. وكلامي قصير عشان ده جروب مش محاضرة."
     )
 
@@ -418,7 +665,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await message.reply_text(
         f"أهلاً بيك في نادي الشطرنج ♟️\n"
         f"ناديني بـ {mention} أو اعمل reply على رسالة مني وأنا أرد.\n"
-        f"لو محتاج تعرف كل حاجة اكتب /help."
+        f"ولو عايز تلعب: /chess — وأنا هرد عليك بالنقلات واللوحة.\n"
+        f"كل حاجة بالتفصيل في /help."
     )
 
 
@@ -437,6 +685,54 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     reset_state(chat.id)
     await message.reply_text("تمام، مسحت اللي فات من دماغي. نبدأ من جديد ♟️")
+
+
+async def cmd_chess(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+    state = get_state(chat.id)
+    state.board = chess.Board()
+    state.thinking = False
+    await send_board(
+        message,
+        state.board,
+        "يلا نلعب. انت الأبيض وأنا الأسود.\n"
+        "ابعت نقلتك زي e4 أو Nf3 أو e2e4، ولو النقلة غلط هقولك.",
+    )
+
+
+async def cmd_board(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+    state = get_state(chat.id)
+    if state.board is None:
+        await _safe_reply(message, "مفيش جيم شغال دلوقتي. اكتب /chess ونبدأ.")
+        return
+    if state.board.is_game_over():
+        note = result_text(state.board) or "الجيم خلص. اكتب /chess لو عايز جيم جديد."
+    elif state.board.turn == chess.WHITE:
+        note = "دورك انت (الأبيض)."
+    else:
+        note = "دوري أنا (الأسود)، استنى ثانية."
+    await send_board(message, state.board, note)
+
+
+async def cmd_resign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    if chat is None or message is None:
+        return
+    state = get_state(chat.id)
+    if state.board is None:
+        await _safe_reply(message, "مفيش جيم شغال أصلاً. اكتب /chess لو عايز نلعب.")
+        return
+    state.board = None
+    state.thinking = False
+    await _safe_reply(message, "ماشي، سبت الجيم وأنا كسبت ده ♟️ اكتب /chess لجيم جديد.")
 
 
 async def on_unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -487,9 +783,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     in_group = chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    addressed = True if not in_group else is_for_me(message, context.bot)
     if in_group:
-        if not is_for_me(message, context.bot):
-            return                            # stay quiet unless called
         text = strip_mention(text, context.bot.username)
         if not text:
             return
@@ -497,6 +792,28 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = text[:MAX_INPUT_CHARS]
     state = get_state(chat.id)
     now = time.monotonic()
+
+    # ---- chess: while a game is live, a plain move is enough (no mention needed)
+    board = state.board
+    if board is not None and not board.is_game_over():
+        if state.thinking:
+            if addressed:
+                await _safe_reply(message, "استنى ثانية، بفكر في نقلتي.")
+            return
+        if board.turn == chess.WHITE:
+            move = parse_move(board, text)
+            if move is not None:
+                if is_duplicate(state, text, now):
+                    return
+                if not rate_limit_ok(state, now):
+                    log.info("chat %s: rate limit hit on a chess move", chat.id)
+                    return
+                state.reply_times.append(now)
+                await play_human_move(message, context, state, board, move)
+                return
+
+    if not addressed:
+        return                                # stay quiet unless called
 
     if is_duplicate(state, text, now):
         log.info("chat %s: duplicate message ignored", chat.id)
@@ -514,8 +831,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     except TelegramError:
         pass
 
+    extra_system = ""
+    if state.board is not None:
+        extra_system = (
+            "\n\nملاحظة: فيه جيم شغال في الشات ده. "
+            + describe_position(state.board)
+            + " لو حد سألك عن الجيم، استخدم المعلومات دي."
+        )
+
     try:
-        reply = await generate_reply(build_contents(state))
+        reply = await generate_reply(build_contents(state), extra_system)
     except Exception as exc:  # noqa: BLE001 - never let one message kill the bot
         log.exception("chat %s: Gemini call failed: %s", chat.id, exc)
         if now - state.last_notice_at > ERROR_NOTICE_WINDOW:
@@ -555,6 +880,9 @@ async def post_init(app: Application) -> None:
                 ("start", "ابدأ الكلام مع البوت"),
                 ("help", "إزاي تناديني وإيه الأوامر"),
                 ("reset", "أنسى الكلام اللي فات"),
+                ("chess", "نبدأ جيم شطرنج"),
+                ("board", "اللوحة الحالية"),
+                ("resign", "تسيب الجيم"),
             ]
         )
     except TelegramError as exc:
@@ -572,6 +900,9 @@ def build_application() -> Application:
     app.add_handler(CommandHandler(["start"], cmd_start))
     app.add_handler(CommandHandler(["help"], cmd_help))
     app.add_handler(CommandHandler(["reset"], cmd_reset))
+    app.add_handler(CommandHandler(["chess", "newgame"], cmd_chess))
+    app.add_handler(CommandHandler(["board"], cmd_board))
+    app.add_handler(CommandHandler(["resign"], cmd_resign))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))

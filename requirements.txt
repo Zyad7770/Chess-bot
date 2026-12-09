@@ -3,3 +3,7 @@
 python-telegram-bot==22.8
 # Official Google Gemini SDK. 3.x needs Python >= 3.11 (see runtime.txt).
 google-genai==3.8.0
+# Chess rules, move legality, FEN and board state for the /chess game.
+chess==2.0.0
+# Async HTTPS calls to the public Stockfish endpoints. Same version PTB uses.
+httpx==0.28.1
