@@ -308,6 +308,11 @@ class ChatState:
 
 _states: "OrderedDict[int, ChatState]" = OrderedDict()
 
+# Interactive PGN review sessions: each move can be opened with a button.
+_PGN_REVIEW_SESSIONS: "OrderedDict[str, dict]" = OrderedDict()
+_PGN_REVIEW_MAX_SESSIONS = 30
+_PGN_MOVES_PER_PAGE = 20
+
 
 def get_state(chat_id: int) -> ChatState:
     state = _states.get(chat_id)
@@ -795,7 +800,7 @@ def chime_in_ok(chat_id: int, message, text: str, state: ChatState, now: float) 
         return False                                   # a spy round has its own flow
     if geo_get(chat_id) is not None:
         return False                                   # a geography round has its own flow
-    if reverse_get(chat_id) is not None or chat_id in _xo_games:
+    if reverse_get(chat_id) is not None or quiz_get(chat_id) is not None or (chat_id in _xo_games and not _xo_games[chat_id].get("finished")):
         return False                                   # another mini-game owns this chat
     if now - state.last_chime_at < CHIME_IN_COOLDOWN:
         return False
@@ -1450,7 +1455,7 @@ async def cmd_chess(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if chat is None or message is None:
         return
-    if geo_get(chat.id) is not None or spy_get(chat.id) is not None or reverse_get(chat.id) is not None or chat.id in _xo_games:
+    if geo_get(chat.id) is not None or spy_get(chat.id) is not None or reverse_get(chat.id) is not None or quiz_get(chat.id) is not None or (chat.id in _xo_games and not _xo_games[chat.id].get("finished")):
         await _safe_reply(message, "فيه لعبة تانية شغالة. خلصوها الأول وبعدها نلعب شطرنج.")
         return
     state = get_state(chat.id)
@@ -1534,8 +1539,85 @@ async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
 
 
+def _pgn_review_keyboard(token: str, moves: list, page: int = 0) -> InlineKeyboardMarkup:
+    start = page * _PGN_MOVES_PER_PAGE
+    end = min(len(moves), start + _PGN_MOVES_PER_PAGE)
+    rows = []
+    row = []
+    for idx in range(start, end):
+        item = moves[idx]
+        icon = {"عبقرية": "✨", "ممتازة": "⭐", "جيدة": "🟢", "غير دقيقة": "🟡", "خطأ": "🟠", "غلطة كبيرة": "🔴"}.get(item["label"], "♟️")
+        button = InlineKeyboardButton(f"{idx + 1}. {icon} {item['san']}", callback_data=f"pgn:{token}:{idx}")
+        row.append(button)
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"pgnpage:{token}:{page-1}"))
+    if end < len(moves):
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"pgnpage:{token}:{page+1}"))
+    if nav:
+        rows.append(nav)
+    return InlineKeyboardMarkup(rows)
+
+
+async def _show_pgn_move(query, session: dict, index: int) -> None:
+    moves = session["moves"]
+    if index < 0 or index >= len(moves):
+        await query.answer("النقلة دي مش موجودة.", show_alert=True)
+        return
+    item = moves[index]
+    board = chess.Board(item["fen"])
+    label = item["label"]
+    caption = (
+        f"♟️ النقلة {index + 1}: {item['mover']} لعب {item['san']}\n"
+        f"التصنيف: {label} {item['icon']}\n"
+        f"خسارة التقييم: {item['loss'] / 100:.2f} بيدق\n"
+        f"أفضل نقلة: {item['best_san']}\n"
+        f"{item['comment']}"
+    )
+    png = await board_png(board, item["uci"])
+    if png:
+        await query.message.reply_photo(
+            photo=InputFile(io.BytesIO(png), filename=f"move-{index+1}.png"),
+            caption=caption[:1000],
+        )
+    else:
+        await query.message.reply_text(caption + "\n\n" + render_board(board))
+    await query.answer("عرضتلك الوضع بعد النقلة دي.")
+
+
+async def on_pgn_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None:
+        return
+    try:
+        parts = query.data.split(":")
+        action, token = parts[0], parts[1]
+        session = _PGN_REVIEW_SESSIONS.get(token)
+        if not session:
+            await query.answer("جلسة التحليل انتهت. ابعت ملف PGN تاني.", show_alert=True)
+            return
+        _PGN_REVIEW_SESSIONS.move_to_end(token)
+        if action == "pgnpage":
+            page = int(parts[2])
+            await query.edit_message_reply_markup(reply_markup=_pgn_review_keyboard(token, session["moves"], page))
+            await query.answer()
+            return
+        if action == "pgn":
+            await _show_pgn_move(query, session, int(parts[2]))
+            return
+        await query.answer()
+    except Exception as exc:
+        log.exception("PGN review callback failed: %s", exc)
+        await query.answer("حصلت مشكلة وأنا بفتح النقلة.", show_alert=True)
+
+
 async def on_pgn_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Download and analyse an uploaded PGN using a local Stockfish binary."""
+    """Analyse a PGN move by move and publish an interactive move selector."""
     message = update.effective_message
     if message is None or message.document is None or message.from_user is None:
         return
@@ -1549,91 +1631,94 @@ async def on_pgn_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not STOCKFISH_PATH:
         await _safe_reply(
             message,
-            "استلمت ملف المباراة ❤️ لكن تحليل النقلات محتاج ملف Stockfish التنفيذي على السيرفر.\n"
-            "ضيف متغير STOCKFISH_PATH بمسار المحرك، أو ثبّت Stockfish وخليه متاحًا باسم stockfish، وبعدها ابعت الملف تاني.\n"
-            "ملحوظة: خدمات المحرك البعيدة المستخدمة في لعب البوت بتجيب أفضل نقلة فقط، ومش كفاية لتحليل PGN كامل وتصنيف النقلات."
+            "استلمت ملف المباراة ❤️ لكن تحليل النقلات محتاج Stockfish محلي على السيرفر.\n"
+            "ثبّت Stockfish واضبط STOCKFISH_PATH، وبعدها ابعت الملف تاني."
         )
         return
-    status = await _safe_reply(message, "♟️ استلمت المباراة! بفك ملف النقلات وبحلله بـ Stockfish... استنى شوية.")
+
+    await _safe_reply(message, "♟️ استلمت المباراة! بحلل كل نقلة واحدة واحدة بـ Stockfish... استنى شوية.")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         raw = await tg_file.download_as_bytearray()
         text_data = bytes(raw).decode("utf-8-sig", errors="replace")
         pgn_io = io.StringIO(text_data)
-        games = []
-        while len(games) < 3:
-            game = chess.pgn.read_game(pgn_io)
-            if game is None:
-                break
-            games.append(game)
-        if not games:
+        game = chess.pgn.read_game(pgn_io)
+        if game is None:
             await _safe_reply(message, "مش قادر أقرأ الملف. اتأكد إنه PGN صحيح وفيه نقلات المباراة.")
             return
-        reports = []
-        for game_index, game in enumerate(games, 1):
-            board = game.board()
-            try:
-                engine = await asyncio.to_thread(chess.engine.SimpleEngine.popen_uci, STOCKFISH_PATH)
-            except Exception as exc:
-                log.warning("Could not start local Stockfish: %s", exc)
-                await _safe_reply(message, "مش قادر أشغّل Stockfish. راجع قيمة STOCKFISH_PATH وتأكد إن المحرك متثبت على السيرفر.")
-                return
-            brilliant = great = mistakes = blunders = inaccuracies = 0
-            notable = []
-            try:
-                for ply, move in enumerate(game.mainline_moves(), 1):
-                    if board.is_game_over():
-                        break
-                    mover = "الأبيض" if board.turn == chess.WHITE else "الأسود"
-                    san = board.san(move)
-                    before = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
-                    before_score = before["score"].pov(board.turn).score(mate_score=100000)
-                    board.push(move)
-                    after = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
-                    after_score = after["score"].pov(not board.turn).score(mate_score=100000)
-                    loss = max(0, before_score - after_score)
-                    # Approximate labels from centipawn loss; "Brilliant" is a heuristic,
-                    # not Chess.com's proprietary classification.
-                    is_best = before.get("pv") and before["pv"][0] == move
-                    if loss <= 15 and is_best and before_score < 500 and after_score - before_score >= 20:
-                        brilliant += 1
-                        notable.append(f"✨ {mover} — {san}: نقلة مميزة جدًا!\nزياد مبسوط بيك ❤️")
-                    elif loss <= 25:
-                        if is_best:
-                            great += 1
-                    elif loss <= 60:
-                        inaccuracies += 1
-                        notable.append(f"🟡 {mover} — {san}: غير دقيقة (خسارة تقريبًا {loss/100:.2f} بيدق).")
-                    elif loss <= 120:
-                        mistakes += 1
-                        best = before.get("pv", [])
-                        best_san = board.copy(stack=False)
-                        # Rebuild the pre-move position to render the engine's best move.
-                        pre = board.copy(stack=False)
-                        pre.pop()
-                        suggestion = pre.san(best[0]) if best else "غير متاح"
-                        notable.append(f"🟠 {mover} — {san}: خطأ. الأفضل كان {suggestion}.")
-                    else:
-                        blunders += 1
-                        best = before.get("pv", [])
-                        pre = board.copy(stack=False)
-                        pre.pop()
-                        suggestion = pre.san(best[0]) if best else "غير متاح"
-                        notable.append(f"🔴 {mover} — {san}: غلطة كبيرة! الأفضل كان {suggestion}.")
-            finally:
-                await asyncio.to_thread(engine.quit)
-            headers = game.headers
-            title = f"المباراة {game_index}: {headers.get('White','الأبيض')} × {headers.get('Black','الأسود')}"
-            reports.append(
-                f"♟️ <b>{escape(title)}</b>\n"
-                f"✨ نقلات مميزة: {brilliant} | ⭐ نقلات جيدة: {great}\n"
-                f"🟡 غير دقيقة: {inaccuracies} | 🟠 أخطاء: {mistakes} | 🔴 هفوات: {blunders}\n"
-                + ("\n".join(notable[:12]) if notable else "\nأداء ثابت، مفيش نقلات بارزة في حدود عمق التحليل.")
-            )
-        report = "\n\n".join(reports)
-        # Telegram message limit safety: split into chunks.
-        for start in range(0, len(report), 3800):
-            await message.reply_text(report[start:start+3800], parse_mode="HTML")
+
+        try:
+            engine = await asyncio.to_thread(chess.engine.SimpleEngine.popen_uci, STOCKFISH_PATH)
+        except Exception as exc:
+            log.warning("Could not start local Stockfish: %s", exc)
+            await _safe_reply(message, "مش قادر أشغّل Stockfish. راجع STOCKFISH_PATH وتأكد إن المحرك متثبت.")
+            return
+
+        counts = {"عبقرية": 0, "ممتازة": 0, "جيدة": 0, "غير دقيقة": 0, "خطأ": 0, "غلطة كبيرة": 0}
+        moves = []
+        board = game.board()
+        try:
+            for ply, move in enumerate(game.mainline_moves(), 1):
+                if board.is_game_over():
+                    break
+                mover = "الأبيض" if board.turn == chess.WHITE else "الأسود"
+                san = board.san(move)
+                before = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
+                before_score = before["score"].pov(board.turn).score(mate_score=100000)
+                pv = before.get("pv", [])
+                best_san = board.san(pv[0]) if pv else "غير متاح"
+                is_best = bool(pv and pv[0] == move)
+                board.push(move)
+                after = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
+                after_score = after["score"].pov(not board.turn).score(mate_score=100000)
+                loss = max(0, before_score - after_score)
+
+                # Heuristic move labels based on engine evaluation, not Chess.com's proprietary labels.
+                if loss <= 15 and is_best and before_score < 500 and after_score - before_score >= 20:
+                    label, icon = "عبقرية", "✨"
+                    comment = "زياد مبسوط بيك ❤️"
+                elif loss <= 15 and is_best:
+                    label, icon, comment = "ممتازة", "⭐", "نقلة قوية جدًا حسب تقييم Stockfish."
+                elif loss <= 30:
+                    label, icon, comment = "جيدة", "🟢", "نقلة كويسة وحافظت على الوضع بشكل جيد."
+                elif loss <= 70:
+                    label, icon, comment = "غير دقيقة", "🟡", "كان فيه اختيار أدق متاح."
+                elif loss <= 150:
+                    label, icon, comment = "خطأ", "🟠", "النقلة دي ضيّعت جزء من أفضلية الوضع."
+                else:
+                    label, icon, comment = "غلطة كبيرة", "🔴", "دي غلطة كبيرة؛ راجع أفضل نقلة مقترحة."
+                counts[label] += 1
+                moves.append({
+                    "ply": ply, "mover": mover, "san": san, "uci": move.uci(),
+                    "fen": board.fen(), "label": label, "icon": icon,
+                    "loss": loss, "best_san": best_san, "comment": comment,
+                })
+        finally:
+            await asyncio.to_thread(engine.quit)
+
+        if not moves:
+            await _safe_reply(message, "الملف مفيهوش نقلات أقدر أحللها.")
+            return
+
+        token = f"{int(time.time())%1000000:x}{random.randrange(0x100000):05x}"
+        _PGN_REVIEW_SESSIONS[token] = {"moves": moves, "created": time.time()}
+        while len(_PGN_REVIEW_SESSIONS) > _PGN_REVIEW_MAX_SESSIONS:
+            _PGN_REVIEW_SESSIONS.popitem(last=False)
+
+        headers = game.headers
+        title = f"{headers.get('White','الأبيض')} × {headers.get('Black','الأسود')}"
+        summary = (
+            f"♟️ <b>تحليل المباراة خلص!</b>\n"
+            f"{escape(title)}\n\n"
+            f"✨ عبقرية: {counts['عبقرية']} | ⭐ ممتازة: {counts['ممتازة']}\n"
+            f"🟢 جيدة: {counts['جيدة']} | 🟡 غير دقيقة: {counts['غير دقيقة']}\n"
+            f"🟠 أخطاء: {counts['خطأ']} | 🔴 هفوات: {counts['غلطة كبيرة']}\n\n"
+            f"اضغط على أي نقلة عشان تشوف صورة الرقعة بعد تنفيذها وشرح تقييم Stockfish."
+        )
+        await message.reply_text(
+            summary, parse_mode="HTML",
+            reply_markup=_pgn_review_keyboard(token, moves, 0),
+        )
     except Exception as exc:
         log.exception("PGN analysis failed")
         await _safe_reply(message, f"حصلت مشكلة أثناء تحليل الملف: {escape(str(exc)[:250])}")
@@ -1699,6 +1784,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     reverse_round = reverse_get(chat.id)
     if reverse_round is not None:
         await reverse_handle_guess(reverse_round, message, text, user, context)
+        return
+
+    quiz_round = quiz_get(chat.id)
+    if quiz_round is not None:
+        await quiz_handle_guess(quiz_round, message, text, user, context)
         return
 
     geo_round = geo_get(chat.id)
@@ -2280,7 +2370,10 @@ async def geo_timeout(bot, chat_id: int, round_id: int) -> None:
 
 async def geo_start_round(bot, chat_id: int, mode: str) -> bool:
     """Start one geography round without needing a command or a replied-to message."""
-    if geo_get(chat_id) is not None or spy_get(chat_id) is not None or reverse_get(chat_id) is not None or chat_id in _xo_games:
+    if geo_get(chat_id) is not None or spy_get(chat_id) is not None or reverse_get(chat_id) is not None or quiz_get(chat_id) is not None:
+        return False
+    xo = _xo_games.get(chat_id)
+    if xo is not None and not xo.get("finished"):
         return False
     state = get_state(chat_id)
     if state.board is not None and not state.board.is_game_over():
@@ -2328,7 +2421,7 @@ async def geo_start(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: st
     if spy_get(chat.id) is not None:
         await _safe_reply(message, "فيه جولة جاسوس شغالة. خلصوها الأول وبعدها نلعب جغرافيا.")
         return
-    if reverse_get(chat.id) is not None or chat.id in _xo_games:
+    if reverse_get(chat.id) is not None or quiz_get(chat.id) is not None or (chat.id in _xo_games and not _xo_games[chat.id].get("finished")):
         await _safe_reply(message, "فيه لعبة تانية شغالة. خلصوها الأول وبعدها نلعب جغرافيا.")
         return
     state = get_state(chat.id)
@@ -2421,7 +2514,7 @@ _spy_rounds: Dict[int, SpyRound] = {}
 _spy_polls: Dict[str, int] = {}     # poll_id -> chat id, because PollAnswer has no chat
 # chat id -> per-game points and player names; persisted to GAME_SCORE_FILE.
 _spy_scores: "OrderedDict[int, Dict[str, object]]" = OrderedDict()
-SCORE_FILE = os.environ.get("GAME_SCORE_FILE", "game_scores.json")
+SCORE_FILE = os.environ.get("GAME_SCORE_FILE", os.path.join(BASE_DIR, "game_scores.json"))
 
 def load_game_scores() -> None:
     """Load persistent per-chat game scores from JSON, if present."""
@@ -2448,9 +2541,13 @@ def save_game_scores() -> None:
                            for game, scores in (board.get("points") or {}).items()},
                 "names": {str(uid): str(name) for uid, name in (board.get("names") or {}).items()},
             }
+        score_dir = os.path.dirname(os.path.abspath(SCORE_FILE))
+        os.makedirs(score_dir, exist_ok=True)
         tmp = SCORE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False)
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, SCORE_FILE)
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not save game scores: %s", exc)
@@ -2741,7 +2838,10 @@ def reverse_clean(value: str) -> str:
     return re.sub(r"[^\w]", "", value.casefold(), flags=re.UNICODE)
 
 async def reverse_start_round(bot, chat_id: int) -> bool:
-    if chat_id in _reverse_rounds or geo_get(chat_id) or spy_get(chat_id) or chat_id in _xo_games:
+    if chat_id in _reverse_rounds or quiz_get(chat_id) or geo_get(chat_id) or spy_get(chat_id):
+        return False
+    xo = _xo_games.get(chat_id)
+    if xo is not None and not xo.get("finished"):
         return False
     state = get_state(chat_id)
     if state.board is not None and not state.board.is_game_over():
@@ -2772,6 +2872,134 @@ async def cmd_reverse(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _safe_reply(message, "تحدي الكلمة المعكوسة شغال بالفعل! أول إجابة صح تكسب.")
         return
     if not await reverse_start_round(context.bot, chat.id):
+        await _safe_reply(message, "في لعبة تانية شغالة في الجروب، خلصوها الأول.")
+
+
+# --------------------------------------------------------------------------- #
+# Quick quiz: first member to answer correctly wins the point.
+# --------------------------------------------------------------------------- #
+QUIZ_QUESTIONS = [
+    ("ما عاصمة مصر؟", "القاهرة", ("القاهره",)),
+    ("كم عدد أيام الأسبوع؟", "7", ("سبعة", "سبع")),
+    ("ما أكبر كوكب في المجموعة الشمسية؟", "المشتري", ()),
+    ("ما الحيوان المعروف بسفينة الصحراء؟", "الجمل", ()),
+    ("كم ضلعًا للمثلث؟", "3", ("ثلاثة", "ثلاث")),
+    ("ما الكوكب الأحمر؟", "المريخ", ()),
+    ("ما عاصمة اليابان؟", "طوكيو", ("tokyo",)),
+    ("كم عدد ألوان قوس قزح؟", "7", ("سبعة", "سبع")),
+    ("ما أسرع حيوان بري؟", "الفهد", ("الشيتا", "cheetah")),
+    ("ما اللغة الرسمية في البرازيل؟", "البرتغالية", ("برتغالي",)),
+    ("كم يساوي 9 × 9؟", "81", ("واحد وثمانون", "واحد وثمانين")),
+    ("ما أكبر محيط على الأرض؟", "المحيط الهادي", ("الهادي", "الهاديء", "pacific")),
+    ("ما العضو الذي يضخ الدم في جسم الإنسان؟", "القلب", ()),
+    ("ما عاصمة فرنسا؟", "باريس", ("paris",)),
+    ("كم عدد قارات العالم؟", "7", ("سبعة", "سبع")),
+    ("ما الغاز الذي تحتاجه النباتات في البناء الضوئي؟", "ثاني أكسيد الكربون", ("co2", "ثاني اكسيد الكربون")),
+    ("من رسم لوحة الموناليزا؟", "ليوناردو دافنشي", ("دافنشي", "ليوناردو")),
+    ("ما أكبر حيوان في العالم؟", "الحوت الأزرق", ("الحوت الازرق",)),
+    ("كم دقيقة في الساعة؟", "60", ("ستون",)),
+    ("ما عاصمة السعودية؟", "الرياض", ()),
+    ("ما ناتج 100 ÷ 4؟", "25", ("خمسة وعشرون", "خمسه وعشرين")),
+    ("أي معدن رمزه الكيميائي Au؟", "الذهب", ()),
+    ("ما اسم المجرة التي نعيش فيها؟", "درب التبانة", ("مجرة درب التبانة",)),
+    ("ما عاصمة إيطاليا؟", "روما", ("rome",)),
+    ("كم عدد حروف اللغة العربية؟", "28", ("ثمانية وعشرون", "ثمانيه وعشرين")),
+]
+
+class QuizRound:
+    def __init__(self, chat_id: int, question: tuple) -> None:
+        self.chat_id = chat_id
+        self.question, self.answer, self.aliases = question
+        self.finished = False
+        self.round_id = time.monotonic_ns()
+        self.task = None
+
+_quiz_rounds: Dict[int, QuizRound] = {}
+_quiz_last: Dict[int, str] = {}
+QUIZ_ROUND_SECONDS = 35
+
+
+def quiz_get(chat_id: int) -> Optional[QuizRound]:
+    return _quiz_rounds.get(chat_id)
+
+
+def quiz_clear(chat_id: int) -> None:
+    round_ = _quiz_rounds.pop(chat_id, None)
+    if round_ is not None and round_.task is not None:
+        try:
+            if round_.task is not asyncio.current_task():
+                round_.task.cancel()
+        except RuntimeError:
+            round_.task.cancel()
+
+
+def quiz_matches(text: str, round_: QuizRound) -> bool:
+    guess = normalize_arabic(text)
+    accepted = (round_.answer,) + tuple(round_.aliases)
+    return bool(guess) and guess in {normalize_arabic(item) for item in accepted}
+
+
+async def quiz_timeout(bot, chat_id: int, round_id: int) -> None:
+    try:
+        await asyncio.sleep(QUIZ_ROUND_SECONDS)
+    except asyncio.CancelledError:
+        return
+    round_ = _quiz_rounds.get(chat_id)
+    if round_ is None or round_.round_id != round_id or round_.finished:
+        return
+    quiz_clear(chat_id)
+    await bot.send_message(chat_id, f"⏱ الوقت خلص! الإجابة كانت: {round_.answer}")
+    await quiz_start_round(bot, chat_id)
+
+
+async def quiz_start_round(bot, chat_id: int) -> bool:
+    if chat_id in _quiz_rounds or geo_get(chat_id) or spy_get(chat_id) or reverse_get(chat_id):
+        return False
+    xo = _xo_games.get(chat_id)
+    if xo is not None and not xo.get("finished"):
+        return False
+    state = get_state(chat_id)
+    if state.board is not None and not state.board.is_game_over():
+        return False
+    choices = [item for item in QUIZ_QUESTIONS if item[0] != _quiz_last.get(chat_id)]
+    question = random.choice(choices or QUIZ_QUESTIONS)
+    _quiz_last[chat_id] = question[0]
+    round_ = QuizRound(chat_id, question)
+    _quiz_rounds[chat_id] = round_
+    round_.task = asyncio.create_task(quiz_timeout(bot, chat_id, round_.round_id))
+    await bot.send_message(
+        chat_id,
+        f"🧠 **أسرع إجابة تكسب!**\n\n{round_.question}\n\n"
+        f"أول إجابة صحيحة تاخد نقطة — معاكم {QUIZ_ROUND_SECONDS} ثانية.",
+        parse_mode="Markdown",
+    )
+    return True
+
+
+async def quiz_handle_guess(round_: QuizRound, message, text: str, user, context) -> None:
+    if round_.finished or not quiz_matches(text, round_):
+        return
+    # Lock the round before awaiting Telegram, so simultaneous correct answers
+    # cannot award more than one point.
+    round_.finished = True
+    quiz_clear(round_.chat_id)
+    name = display_name(user)
+    total = score_award(round_.chat_id, "quiz", user.id, name, 1)
+    await message.reply_text(
+        f"🏆 أسرع واحد! {name} جاوب صح: {round_.answer}\n+1 نقطة | رصيدك في الأسئلة: {total}"
+    )
+    await asyncio.sleep(1)
+    await quiz_start_round(context.bot, round_.chat_id)
+
+
+async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat, message = update.effective_chat, update.effective_message
+    if chat is None or message is None:
+        return
+    if quiz_get(chat.id) is not None:
+        await _safe_reply(message, "تحدي الأسئلة شغال بالفعل! أول إجابة صح تكسب.")
+        return
+    if not await quiz_start_round(context.bot, chat.id):
         await _safe_reply(message, "في لعبة تانية شغالة في الجروب، خلصوها الأول.")
 
 
@@ -2832,10 +3060,13 @@ async def cmd_xo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat, message = update.effective_chat, update.effective_message
     if chat is None or message is None:
         return
-    if chat.id in _xo_games:
+    existing_xo = _xo_games.get(chat.id)
+    if existing_xo is not None and not existing_xo.get("finished"):
         await _safe_reply(message, "في لعبة إكس أو شغالة بالفعل في الجروب.")
         return
-    if geo_get(chat.id) or spy_get(chat.id) or reverse_get(chat.id):
+    if existing_xo is not None and existing_xo.get("finished"):
+        _xo_games.pop(chat.id, None)
+    if geo_get(chat.id) or spy_get(chat.id) or reverse_get(chat.id) or quiz_get(chat.id):
         await _safe_reply(message, "خلصوا اللعبة الحالية الأول وبعدها نلعب إكس أو.")
         return
     state = get_state(chat.id)
@@ -2850,9 +3081,19 @@ async def xo_start(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str
     user = query.from_user if query else None
     if chat is None or user is None:
         return
-    if chat.id in _xo_games:
+    existing_xo = _xo_games.get(chat.id)
+    if existing_xo is not None and not existing_xo.get("finished"):
         await query.answer("في لعبة شغالة بالفعل.", show_alert=True)
         return
+    if geo_get(chat.id) or spy_get(chat.id) or reverse_get(chat.id) or quiz_get(chat.id):
+        await query.answer("في لعبة تانية شغالة في الجروب. خلصوها الأول.", show_alert=True)
+        return
+    state = get_state(chat.id)
+    if state.board is not None and not state.board.is_game_over():
+        await query.answer("في جيم شطرنج شغال. خلصوه الأول.", show_alert=True)
+        return
+    if existing_xo is not None:
+        _xo_games.pop(chat.id, None)
     game = {"board": [""]*9, "mode": mode, "player_id": user.id,
             "player_name": display_name(user), "player2_id": None,
             "player2_name": None, "turn": user.id, "finished": False}
@@ -2947,7 +3188,8 @@ def games_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("♟️ الشطرنج", callback_data="games:chess"), InlineKeyboardButton("🕵️ الجاسوس", callback_data="games:spy")],
         [InlineKeyboardButton("🌍 الجغرافيا", callback_data="games:geo"), InlineKeyboardButton("🔤 الكلمة المعكوسة", callback_data="games:reverse")],
-        [InlineKeyboardButton("⭕ إكس أو", callback_data="games:xo"), InlineKeyboardButton("🏆 سجل النقاط", callback_data="games:top")],
+        [InlineKeyboardButton("⭕ إكس أو", callback_data="games:xo"), InlineKeyboardButton("🧠 أسرع إجابة", callback_data="games:quiz")],
+        [InlineKeyboardButton("🏆 سجل النقاط", callback_data="games:top")],
     ])
 
 async def cmd_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2964,7 +3206,16 @@ async def on_games_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if action == "geo":
         await query.message.reply_text("🌍 اختار تحدي الجغرافيا:", reply_markup=geo_menu_keyboard())
     elif action == "reverse":
-        if not await reverse_start_round(context.bot, query.message.chat_id):
+        chat_id = query.message.chat_id
+        if reverse_get(chat_id) is not None:
+            await query.message.reply_text("🔤 تحدي الكلمة المعكوسة شغال بالفعل! أول إجابة صح تكسب.")
+        elif not await reverse_start_round(context.bot, chat_id):
+            await query.message.reply_text("في لعبة تانية شغالة في الجروب، خلصوها الأول.")
+    elif action == "quiz":
+        chat_id = query.message.chat_id
+        if quiz_get(chat_id) is not None:
+            await query.message.reply_text("🧠 تحدي الأسئلة شغال بالفعل! أول إجابة صح تكسب.")
+        elif not await quiz_start_round(context.bot, chat_id):
             await query.message.reply_text("في لعبة تانية شغالة في الجروب، خلصوها الأول.")
     elif action == "xo":
         await query.message.reply_text("⭕ اختار طريقة اللعب:", reply_markup=xo_mode_keyboard())
@@ -2979,10 +3230,9 @@ def spy_board(chat_id: int) -> Dict[str, object]:
     """One board per chat, with a column per game so /me can split them."""
     board = _spy_scores.get(chat_id)
     if board is None:
-        board = {"points": {"spy": {}, "geo": {}, "reverse": {}, "xo": {}, "chess": {}}, "names": {}}
+        board = {"points": {"spy": {}, "geo": {}, "reverse": {}, "xo": {}, "chess": {}, "quiz": {}}, "names": {}}
         _spy_scores[chat_id] = board
-        while len(_spy_scores) > MAX_TRACKED_CHATS:
-            _spy_scores.popitem(last=False)
+        # Scores are permanent records: never apply the RAM chat-state LRU limit here.
     _spy_scores.move_to_end(chat_id)
     return board
 
@@ -3020,31 +3270,46 @@ def geo_points_of(chat_id: int, user_id: int) -> int:
 
 
 def total_points_of(chat_id: int, user_id: int) -> int:
-    return spy_points_of(chat_id, user_id) + geo_points_of(chat_id, user_id)
+    board = _spy_scores.get(chat_id) or {}
+    points = board.get("points") or {}
+    return sum(int(points.get(game, {}).get(user_id, 0)) for game in ("spy", "geo", "reverse", "xo", "chess", "quiz"))
 
 
-def spy_top_text(chat_id: int) -> str:
+def spy_top_rows(chat_id: int) -> List[Tuple[int, int]]:
     board = _spy_scores.get(chat_id) or {}
     names = board.get("names") or {}
     totals: Dict[int, int] = {}
     for game_points_map in (board.get("points") or {}).values():
         for user_id, score in game_points_map.items():
-            totals[user_id] = totals.get(user_id, 0) + int(score)
+            uid = int(user_id)
+            totals[uid] = totals.get(uid, 0) + int(score)
+    return sorted(((uid, score) for uid, score in totals.items() if score > 0),
+                  key=lambda item: (-item[1], str(names.get(item[0], "")).casefold()))
+
+
+def spy_top_text(chat_id: int) -> str:
+    """Full permanent leaderboard, ranked by the sum of all game points."""
+    board = _spy_scores.get(chat_id) or {}
+    names = board.get("names") or {}
+    points = board.get("points") or {}
+    game_labels = (("spy", "🕵️ جاسوس"), ("geo", "🌍 جغرافيا"),
+                   ("reverse", "🔤 معكوسة"), ("xo", "⭕ XO"),
+                   ("chess", "♟️ شطرنج"), ("quiz", "🧠 أسئلة"))
+    totals: Dict[int, int] = {}
+    for game_points_map in points.values():
+        for user_id, score in game_points_map.items():
+            totals[int(user_id)] = totals.get(int(user_id), 0) + int(score)
     totals = {user_id: score for user_id, score in totals.items() if score > 0}
     if not totals:
-        return "لسه محدش خد نقط. ابدأوا أي لعبة من ألعاب الجروب وهتظهر النتائج هنا."
-    rows = sorted(totals.items(), key=lambda item: (-int(item[1]), str(names.get(item[0], ""))))
-    lines = ["ترتيب النقط في الجروب:"]
-    for place, (user_id, score) in enumerate(rows[:SPY_TOP_LIMIT], 1):
-        details = []
-        labels = (("spy", "جاسوس"), ("geo", "جغرافيا"), ("reverse", "معكوسة"), ("xo", "XO"), ("chess", "شطرنج"))
-        for key, label in labels:
-            value = int((board.get("points") or {}).get(key, {}).get(user_id, 0))
-            if value:
-                details.append(f"{label} {value}")
-        suffix = " | " + "، ".join(details) if details else ""
-        lines.append(f"{place}. {names.get(user_id, '؟')} — {score} نقطة{suffix}")
-    return "\n".join(lines)
+        return "🏆 ترتيب نقاط الجروب\nلسه محدش خد نقط. ابدأوا أي لعبة وهتظهر النتائج هنا."
+    rows = sorted(totals.items(), key=lambda item: (-item[1], str(names.get(item[0], "" )).casefold()))
+    lines = ["🏆 ترتيب نقاط الجروب", "النقاط بتتجمع من كل الألعاب ومش بتتصفر."]
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    for place, (user_id, total) in enumerate(rows, 1):
+        details = [f"{label}: {int(points.get(key, {}).get(user_id, 0))}" for key, label in game_labels]
+        player_name = str(names.get(user_id, f"عضو {user_id}"))
+        lines.append(f"{medals.get(place, str(place) + '.') } {player_name} — {total} نقطة\n" + " | ".join(details))
+    return "\n\n".join(lines)
 
 
 def spy_my_text(chat_id: int, user) -> str:
@@ -3056,13 +3321,17 @@ def spy_my_text(chat_id: int, user) -> str:
     reverse_points = int(points.get("reverse", {}).get(user.id, 0))
     xo_points = int(points.get("xo", {}).get(user.id, 0))
     chess_points = int(points.get("chess", {}).get(user.id, 0))
-    total = spy_points + geo_points + reverse_points + xo_points + chess_points
+    quiz_points = int(points.get("quiz", {}).get(user.id, 0))
+    total = spy_points + geo_points + reverse_points + xo_points + chess_points + quiz_points
     if total <= 0:
-        return f"يا {name}، لسه معندكش نقط. ابدأوا لعبة وخد أول نقطة 💪"
+        return f"يا {name}، لسه معندكش نقط. ابدأ لعبة وخد أول نقطة 💪\nترتيبك هيظهر هنا بعد أول فوز."
+    ranking = spy_top_rows(chat_id)
+    rank = next((i for i, (uid, _score) in enumerate(ranking, 1) if uid == user.id), None)
+    rank_text = f"\n🏆 ترتيبك: المركز {rank} من {len(ranking)}" if rank else ""
     return (
-        f"يا {name}، معاك {total} نقطة إجماليًا.\n"
+        f"يا {name}، معاك {total} نقطة إجماليًا.{rank_text}\n"
         f"🕵️ الجاسوس: {spy_points} · 🌍 الجغرافيا: {geo_points}\n"
-        f"🔤 الكلمة المعكوسة: {reverse_points} · ⭕ XO: {xo_points} · ♟️ الشطرنج: {chess_points}"
+        f"🔤 الكلمة المعكوسة: {reverse_points} · ⭕ XO: {xo_points} · ♟️ الشطرنج: {chess_points} · 🧠 الأسئلة: {quiz_points}"
     )
 
 
@@ -3193,8 +3462,12 @@ async def cmd_spy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         await _safe_reply(message, f"اللعبة دي للجروبات، ومحتاجة {SPY_MIN_PLAYERS} لاعبين على الأقل.")
         return
-    if geo_get(chat.id) is not None or reverse_get(chat.id) is not None or chat.id in _xo_games:
+    if geo_get(chat.id) is not None or reverse_get(chat.id) is not None or quiz_get(chat.id) is not None or (chat.id in _xo_games and not _xo_games[chat.id].get("finished")):
         await _safe_reply(message, "فيه لعبة تانية شغالة. خلصوها الأول وبعدها نلعب جاسوس.")
+        return
+    state = get_state(chat.id)
+    if state.board is not None and not state.board.is_game_over():
+        await _safe_reply(message, "في جيم شطرنج شغال. خلصوه الأول وبعدها نلعب جاسوس.")
         return
     existing = spy_get(chat.id)
     if existing is not None and not existing.finished:
@@ -3537,7 +3810,21 @@ async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if chat is None or message is None:
         return
-    await _safe_reply(message, spy_top_text(chat.id))
+    leaderboard = spy_top_text(chat.id)
+    # Telegram messages are limited to 4096 characters; keep each chunk readable.
+    chunks: List[str] = []
+    current = ""
+    for block in leaderboard.split("\n\n"):
+        candidate = (current + "\n\n" + block).strip()
+        if len(candidate) > 3500 and current:
+            chunks.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    for chunk in chunks:
+        await _safe_reply(message, chunk)
 
 
 async def cmd_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3699,6 +3986,10 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _reverse_rounds.pop(chat.id, None) is not None:
         await _safe_reply(message, "قفلت تحدي الكلمة المعكوسة.")
         return
+    if quiz_get(chat.id) is not None:
+        quiz_clear(chat.id)
+        await _safe_reply(message, "قفلت تحدي الأسئلة.")
+        return
     if _xo_games.pop(chat.id, None) is not None:
         await _safe_reply(message, "قفلت لعبة XO.")
         return
@@ -3738,7 +4029,9 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "ابدأ البوت"),
             BotCommand("help", "المساعدة"),
             BotCommand("games", "قائمة الألعاب"),
-            BotCommand("top", "ترتيب النقاط"),
+            BotCommand("quiz", "لعبة أسرع إجابة"),
+            BotCommand("top", "ترتيب النقاط لكل الألعاب"),
+            BotCommand("ranking", "قائمة ترتيب الأعضاء"),
         ])
     except TelegramError as exc:
         log.warning("Could not set bot commands: %s", exc)
@@ -3769,14 +4062,16 @@ def build_application() -> Application:
     app.add_handler(CommandHandler(["flags"], cmd_flags))
     app.add_handler(CommandHandler(["places"], cmd_places))
     app.add_handler(CommandHandler(["reverse", "backword"], cmd_reverse))
+    app.add_handler(CommandHandler(["quiz", "questions"], cmd_quiz))
     app.add_handler(CommandHandler(["xo", "tictactoe"], cmd_xo))
     app.add_handler(CommandHandler(["next"], cmd_next))
-    app.add_handler(CommandHandler(["top"], cmd_top))
+    app.add_handler(CommandHandler(["top", "ranking"], cmd_top))
     app.add_handler(CommandHandler(["me"], cmd_me))
     app.add_handler(CallbackQueryHandler(on_spy_callback, pattern=r"^spy:"))
     app.add_handler(CallbackQueryHandler(on_geo_callback, pattern=r"^geo:"))
     app.add_handler(CallbackQueryHandler(on_xo_callback, pattern=r"^xo:"))
     app.add_handler(CallbackQueryHandler(on_games_callback, pattern=r"^games:"))
+    app.add_handler(CallbackQueryHandler(on_pgn_review_callback, pattern=r"^pgn(?:page)?:"))
     app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.Document.ALL, on_pgn_document))
