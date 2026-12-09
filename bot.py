@@ -888,7 +888,8 @@ def help_text(mention: str) -> str:
         "/spy — جولة جديدة (٣ لـ ١٢ لاعب)\n"
         "/vote — التصويت على الجاسوس\n"
         "/reveal — البادي بس: يقفل الجولة ويكشف\n"
-        "/stop — البادي بس: يلغي الجولة\n\n"
+        "/stop — البادي بس: يلغي الجولة\n"
+        "/word — يبعتلك كلمتك في الخاص (أو اكتب كلمتي)\n\n"
         "مش برد على كل رسالة، بس لما تناديني. وكلامي قصير عشان ده جروب مش محاضرة."
     )
 
@@ -999,6 +1000,8 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if getattr(update, "callback_query", None) is not None:   # a tap is not talk
+        return
     message = update.effective_message
     chat = update.effective_chat
     if message is None or chat is None:
@@ -1048,8 +1051,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 await play_human_move(message, context, state, board, move)
                 return
 
+    if in_group and is_word_request(text):     # "كلمتي" works without a mention
+        await spy_send_word(context, message, user, chat)
+        return
+
     if not addressed:
         return                                # stay quiet unless called
+
+    if is_game_noise(chat.id, message, text):
+        log.info("chat %s: button label or reply to a game message ignored", chat.id)
+        return
 
     if is_duplicate(state, text, now):
         log.info("chat %s: duplicate message ignored", chat.id)
@@ -1143,6 +1154,7 @@ class SpyRound:
         self.vote_id: Optional[int] = None
         self.created_at = created_at
         self.timeout_task: Optional[object] = None
+        self.message_ids: set = set()     # the bot's own game messages, so chat never answers them
 
 
 _spy_rounds: Dict[int, SpyRound] = {}
@@ -1185,6 +1197,96 @@ def spy_parse(data: str) -> Tuple[str, int, int]:
     round_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     target = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
     return action, round_id, target
+
+
+def normalize_arabic(text: str) -> str:
+    """Fold the spellings people actually type, so "أنا معاكم" == "انا معاكم"."""
+    text = text or ""
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ٱ", "ا"), ("ى", "ي"), ("ة", "ه")):
+        text = text.replace(a, b)
+    text = re.sub(r"[\u064B-\u0652\u0670\u0640]", "", text)     # diacritics and tatweel
+    text = re.sub(r"[^\w\s]", " ", text)                        # punctuation and emoji
+    return " ".join(text.split()).lower()
+
+
+# The game's own button labels. Typed back at the bot they are still noise, not talk.
+GAME_LABELS = ("أنا معاكم", "يلا نبدأ", "وريني كلمتي", "ورينى كلمتى")
+_GAME_LABELS_NORM = tuple(normalize_arabic(label) for label in GAME_LABELS)
+_SPY_WORD_TRIGGERS = tuple(normalize_arabic(x) for x in ("كلمتي", "كلمتى", "وريني كلمتي", "ورينى كلمتى"))
+
+
+def is_game_noise(chat_id: int, message, text: str) -> bool:
+    """True for button labels, and for replies to the game's own messages.
+
+    The chat model only ever runs on real talk. A tap, a label typed back at the
+    bot, or a reply to the lobby is not talk, and in a big group it is just noise.
+    """
+    norm = normalize_arabic(text)
+    if not norm:
+        return True
+    if norm in _GAME_LABELS_NORM:
+        return True
+    if len(norm.split()) <= 6 and any(label in norm for label in _GAME_LABELS_NORM):
+        return True
+    round_ = spy_get(chat_id)
+    if round_ is not None:
+        replied = getattr(message, "reply_to_message", None)
+        mid = getattr(replied, "message_id", None) if replied is not None else None
+        if mid and mid in round_.message_ids:
+            return True
+    return False
+
+
+def is_word_request(text: str) -> bool:
+    norm = normalize_arabic(text)
+    if not norm:
+        return False
+    return norm in _SPY_WORD_TRIGGERS or (
+        len(norm.split()) <= 3 and any(trigger in norm for trigger in _SPY_WORD_TRIGGERS)
+    )
+
+
+def spy_word_for(round_: SpyRound, user_id: int) -> str:
+    return SPY_SPY_WORD if user_id == round_.spy_id else f"كلمتك: {round_.word}"
+
+
+async def spy_send_word(context, message, user, chat) -> None:
+    """Hand a player their word. Private whenever Telegram allows it."""
+    round_ = spy_get(chat.id)
+    if round_ is None:
+        await _safe_reply(message, "مفيش جولة شغالة دلوقتي. اكتب /spy ونبدأ.")
+        return
+    if not round_.locked:
+        await _safe_reply(message, "استنوا البادي يضغط \"يلا نبدأ\" الأول.")
+        return
+    if user.id not in round_.players:
+        await _safe_reply(message, "انت مش في الجولة دي.")
+        return
+    body = spy_word_for(round_, user.id)
+    if chat.type == ChatType.PRIVATE:
+        await _safe_reply(message, body)
+        return
+    try:
+        await context.bot.send_message(user.id, body)
+    except Exception as exc:  # noqa: BLE001 - a closed DM is normal, not a failure
+        log.info("spy: could not DM the word to %s: %s", user.id, exc)
+        await _safe_reply(
+            message,
+            f"مش قادر أبعتلك خاص يا {display_name(user)}. "
+            "افتح الشات معايا وابعت /start مرة واحدة، وبعدها /word هيوصلك في الخاص. "
+            "أو اضغط زرار \"وريني كلمتي\" في الرسالة اللي فوق.",
+        )
+        return
+    await _safe_reply(message, f"بعتلك كلمتك في الخاص يا {display_name(user)} 🤫")
+
+
+async def cmd_word(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    message = update.effective_message
+    user = update.effective_user
+    if chat is None or message is None or user is None:
+        return
+    await spy_send_word(context, message, user, chat)
 
 
 def spy_lobby_text(round_: SpyRound) -> str:
@@ -1283,7 +1385,7 @@ async def spy_edit(query, text: str, keyboard) -> None:
         await query.edit_message_text(text, reply_markup=keyboard)
     except TelegramError as exc:
         # "message is not modified" is normal when two people tap at once
-        log.info("spy: could not update the message: %s", exc)
+        log.warning("spy: could not update the game message: %s", exc)
     except Exception as exc:  # noqa: BLE001 - editing is cosmetic, never fatal
         log.info("spy: could not update the message: %s", exc)
 
@@ -1342,6 +1444,8 @@ async def cmd_spy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         spy_clear(chat.id)
         return
     round_.lobby_id = getattr(sent, "message_id", None)
+    if round_.lobby_id:
+        round_.message_ids.add(round_.lobby_id)
     round_.timeout_task = spy_schedule_timeout(context.bot, chat.id, round_.round_id)
 
 
@@ -1382,15 +1486,22 @@ async def _spy_start(query, round_: SpyRound, user, bot) -> None:
     round_.votes.clear()
     await spy_answer(query, "يلا بينا 🕵️")
     await spy_edit(query, spy_lobby_text(round_), spy_lobby_keyboard(round_))
+    # A brand new message at the bottom of the chat, with the button on it: editing
+    # the old lobby can fail or get scrolled away, so this is the one people see.
     try:
-        await bot.send_message(
+        sent = await bot.send_message(
             round_.chat_id,
             f"الفئة: {category}\n"
             "كل واحد يضغط \"وريني كلمتي\" ويشوف كلمته لوحده، وميقولهاش لحد.\n"
+            "ولو الزرار مش ظاهر عندك: اكتب /word وأنا أبعتلك كلمتك في الخاص.\n"
             "اسألوا بعض أسئلة عن الكلمة، ولما تخلصوا اكتبوا /vote.",
+            reply_markup=spy_lobby_keyboard(round_),
         )
+        message_id = getattr(sent, "message_id", None)
+        if message_id:
+            round_.message_ids.add(message_id)
     except Exception as exc:  # noqa: BLE001 - the round is already live
-        log.info("spy: could not post the category: %s", exc)
+        log.warning("spy: could not post the category and word button: %s", exc)
 
 
 async def _spy_word(query, round_: SpyRound, user) -> None:
@@ -1486,6 +1597,8 @@ async def cmd_vote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.warning("spy: could not post the vote: %s", exc)
         return
     round_.vote_id = getattr(sent, "message_id", None)
+    if round_.vote_id:
+        round_.message_ids.add(round_.vote_id)
 
 
 async def cmd_reveal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1553,6 +1666,7 @@ async def post_init(app: Application) -> None:
                 ("vote", "صوّت لمين الجاسوس"),
                 ("reveal", "اكشف الجاسوس (للبادي)"),
                 ("stop", "الغي جولة الجاسوس (للبادي)"),
+                ("word", "كلمتك في مين الجاسوس"),
             ]
         )
     except TelegramError as exc:
@@ -1577,6 +1691,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler(["vote"], cmd_vote))
     app.add_handler(CommandHandler(["reveal"], cmd_reveal))
     app.add_handler(CommandHandler(["stop"], cmd_stop))
+    app.add_handler(CommandHandler(["word", "kalimti"], cmd_word))
     app.add_handler(CallbackQueryHandler(on_spy_callback, pattern=r"^spy:"))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
