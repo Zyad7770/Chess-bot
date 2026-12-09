@@ -36,7 +36,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from html import escape
+from html import escape, unescape
 from collections import OrderedDict, deque
 from typing import Deque, Dict, List, Optional, Tuple
 
@@ -2876,47 +2876,252 @@ async def cmd_reverse(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # --------------------------------------------------------------------------- #
-# Quick quiz: first member to answer correctly wins the point.
+# Quiz ladder: four stages, five correct answers per stage.
 # --------------------------------------------------------------------------- #
-QUIZ_QUESTIONS = [
-    ("ما عاصمة مصر؟", "القاهرة", ("القاهره",)),
-    ("كم عدد أيام الأسبوع؟", "7", ("سبعة", "سبع")),
-    ("ما أكبر كوكب في المجموعة الشمسية؟", "المشتري", ()),
-    ("ما الحيوان المعروف بسفينة الصحراء؟", "الجمل", ()),
-    ("كم ضلعًا للمثلث؟", "3", ("ثلاثة", "ثلاث")),
-    ("ما الكوكب الأحمر؟", "المريخ", ()),
-    ("ما عاصمة اليابان؟", "طوكيو", ("tokyo",)),
-    ("كم عدد ألوان قوس قزح؟", "7", ("سبعة", "سبع")),
-    ("ما أسرع حيوان بري؟", "الفهد", ("الشيتا", "cheetah")),
-    ("ما اللغة الرسمية في البرازيل؟", "البرتغالية", ("برتغالي",)),
-    ("كم يساوي 9 × 9؟", "81", ("واحد وثمانون", "واحد وثمانين")),
-    ("ما أكبر محيط على الأرض؟", "المحيط الهادي", ("الهادي", "الهاديء", "pacific")),
-    ("ما العضو الذي يضخ الدم في جسم الإنسان؟", "القلب", ()),
-    ("ما عاصمة فرنسا؟", "باريس", ("paris",)),
-    ("كم عدد قارات العالم؟", "7", ("سبعة", "سبع")),
-    ("ما الغاز الذي تحتاجه النباتات في البناء الضوئي؟", "ثاني أكسيد الكربون", ("co2", "ثاني اكسيد الكربون")),
-    ("من رسم لوحة الموناليزا؟", "ليوناردو دافنشي", ("دافنشي", "ليوناردو")),
-    ("ما أكبر حيوان في العالم؟", "الحوت الأزرق", ("الحوت الازرق",)),
-    ("كم دقيقة في الساعة؟", "60", ("ستون",)),
-    ("ما عاصمة السعودية؟", "الرياض", ()),
-    ("ما ناتج 100 ÷ 4؟", "25", ("خمسة وعشرون", "خمسه وعشرين")),
-    ("أي معدن رمزه الكيميائي Au؟", "الذهب", ()),
-    ("ما اسم المجرة التي نعيش فيها؟", "درب التبانة", ("مجرة درب التبانة",)),
-    ("ما عاصمة إيطاليا؟", "روما", ("rome",)),
-    ("كم عدد حروف اللغة العربية؟", "28", ("ثمانية وعشرون", "ثمانيه وعشرين")),
+QUIZ_STAGES = [
+    {
+        "name": "المبتدئ",
+        "points": 1,
+        "questions": [
+            ("ما عاصمة أستراليا؟", "كانبرا", ("كانبيرا", "canberra")),
+            ("ما أكبر قارة في العالم مساحة؟", "آسيا", ("اسيا",)),
+            ("كم عدد أضلاع الشكل السداسي؟", "6", ("ستة", "سته")),
+            ("ما الكوكب الأقرب إلى الشمس؟", "عطارد", ()),
+            ("ما العنصر الذي رمزه الكيميائي O؟", "الأكسجين", ("اكسجين",)),
+            ("ما عاصمة المغرب؟", "الرباط", ()),
+            ("كم دقيقة في ساعتين؟", "120", ("مئة وعشرون", "مائه وعشرون")),
+            ("ما الحيوان الذي يُلقب بملك الغابة؟", "الأسد", ("اسد",)),
+            ("ما أكبر عضو في جسم الإنسان؟", "الجلد", ()),
+            ("ما اللغة الرسمية في الأرجنتين؟", "الإسبانية", ("الاسبانية", "اسباني")),
+            ("ما اسم صغير الضفدع؟", "شرغوف", ("أبو ذنيبة", "ابو ذنيبه")),
+            ("كم عدد ألوان علم مصر؟", "3", ("ثلاثة", "ثلاث")),
+        ],
+    },
+    {
+        "name": "المتوسط",
+        "points": 2,
+        "questions": [
+            ("ما المضيق الذي يفصل بين آسيا وأمريكا الشمالية؟", "بيرينغ", ("مضيق بيرينغ", "بيرنج")),
+            ("ما عاصمة كندا؟", "أوتاوا", ("اوتاوا", "ottawa")),
+            ("ما الغاز الأكثر وجودًا في الغلاف الجوي للأرض؟", "النيتروجين", ("الازوت",)),
+            ("في أي عام سقطت القسطنطينية؟", "1453", ("ألف وأربعمئة وثلاثة وخمسون",)),
+            ("ما اسم العملية التي تصنع بها النباتات غذاءها؟", "البناء الضوئي", ("التمثيل الضوئي",)),
+            ("من مؤلف رواية البؤساء؟", "فيكتور هوجو", ("فيكتور هوغو", "هوجو")),
+            ("ما العملة الرسمية لليابان؟", "الين", ("yen",)),
+            ("ما أطول نهر في أوروبا؟", "الفولغا", ("نهر الفولجا", "الفولجا")),
+            ("ما الوحدة الأساسية لقياس شدة التيار الكهربائي؟", "الأمبير", ("امبير", "ampere")),
+            ("أي دولة تُعرف ببلاد الألف بحيرة؟", "فنلندا", ()),
+            ("ما اسم المعاهدة التي أنهت الحرب رسميًا بين ألمانيا والحلفاء بعد الحرب العالمية الأولى؟", "فرساي", ("معاهدة فرساي",)),
+            ("ما الطبقة التي تحمي الأرض من معظم الأشعة فوق البنفسجية؟", "الأوزون", ("طبقة الأوزون",)),
+        ],
+    },
+    {
+        "name": "الصعب",
+        "points": 3,
+        "questions": [
+            ("من العالم الذي صاغ مبدأ عدم اليقين في ميكانيكا الكم؟", "هايزنبرغ", ("فيرنر هايزنبرغ", "هايزنبرج")),
+            ("ما اسم أعمق نقطة معروفة في محيطات الأرض؟", "تشالنجر ديب", ("تشالنجر", "challenger deep")),
+            ("ما المعركة التي أوقفت التوسع الأموي غربًا في بلاد الغال عام 732؟", "بلاط الشهداء", ("تور", "معركة تور")),
+            ("ما العنصر الكيميائي الذي عدده الذري 74؟", "التنجستن", ("وولفرام", "تنغستن")),
+            ("من صاحب كتاب نقد العقل المحض؟", "إيمانويل كانط", ("كانط",)),
+            ("ما اسم أكبر أقمار كوكب زحل؟", "تيتان", ("تايتان",)),
+            ("ما المعاهدة التي قسمت مناطق النفوذ بين بريطانيا وفرنسا في المشرق خلال الحرب العالمية الأولى؟", "سايكس بيكو", ("سايكس-بيكو",)),
+            ("ما الفرع الرياضي الذي يدرس خواص الأشكال التي لا تتغير بالتمدد المستمر؟", "الطوبولوجيا", ("التبولوجيا",)),
+            ("في أي دولة تقع مدينة تمبكتو التاريخية؟", "مالي", ()),
+            ("ما اسم أول عنصر في الجدول الدوري؟", "الهيدروجين", ()),
+            ("من العالم المسلم الذي اشتهر بتأسيس علم الجبر؟", "الخوارزمي", ()),
+            ("ما اسم المجرة الكبيرة الأقرب إلى درب التبانة؟", "أندروميدا", ("المرأة المسلسلة", "اندروميدا")),
+        ],
+    },
+    {
+        "name": "الخبير",
+        "points": 5,
+        "questions": [
+            ("ما اسم الحد الفاصل حول الثقب الأسود الذي لا يستطيع الضوء بعده الإفلات؟", "أفق الحدث", ()),
+            ("من صاحب مبرهنات عدم الاكتمال في المنطق الرياضي؟", "كورت غودل", ("غودل", "جودل", "كورت جودل")),
+            ("ما اسم الاتفاقية التي أنشأت الجماعة الاقتصادية الأوروبية عام 1957؟", "معاهدة روما", ("روما",)),
+            ("ما الجسيم الحامل للقوة الكهرومغناطيسية؟", "الفوتون", ()),
+            ("ما اسم أقدم ملحمة أدبية معروفة وصلت إلينا؟", "ملحمة جلجامش", ("جلجامش",)),
+            ("ما الثابت الفيزيائي الذي يحدد مقدار طاقة الفوتون بالنسبة إلى تردده؟", "ثابت بلانك", ("بلانك",)),
+            ("ما اسم التحول المباشر من الحالة الصلبة إلى الغازية؟", "التسامي", ()),
+            ("أي حضارة بنت مدينة ماتشو بيتشو؟", "الإنكا", ("انكا",)),
+            ("ما اسم المقياس اللوغاريتمي المستخدم لقياس حموضة المحاليل؟", "الرقم الهيدروجيني", ("ph", "بي اتش")),
+            ("من الفيلسوف الذي ألّف كتاب الأخلاق إلى نيقوماخوس؟", "أرسطو", ("ارسطو",)),
+            ("ما اسم أعمق بحيرة مياه عذبة في العالم؟", "بايكال", ("بحيرة بايكال",)),
+            ("ما النظرية التي تفسر انجراف القارات وتكوّن الصفائح؟", "تكتونية الصفائح", ("نظرية الصفائح التكتونية", "الصفائح التكتونية")),
+        ],
+    },
 ]
+QUIZ_QUESTIONS = [q for stage in QUIZ_STAGES for q in stage["questions"]]
+QUIZ_STAGE_GOAL = 5
 
 class QuizRound:
-    def __init__(self, chat_id: int, question: tuple) -> None:
+    def __init__(self, chat_id: int, question: tuple, stage: int) -> None:
         self.chat_id = chat_id
         self.question, self.answer, self.aliases = question
+        self.stage = stage
         self.finished = False
         self.round_id = time.monotonic_ns()
         self.task = None
 
 _quiz_rounds: Dict[int, QuizRound] = {}
 _quiz_last: Dict[int, str] = {}
+_quiz_progress: Dict[int, Dict[str, int]] = {}
 QUIZ_ROUND_SECONDS = 35
+
+# Live question source: Open Trivia Database (OpenTDB). Its verified question
+# bank currently exceeds 5,000 questions. A session token prevents repeats;
+# token is kept on the Railway volume so restarts do not reset the session.
+OPENTDB_BASE = "https://opentdb.com"
+QUIZ_TOKEN_FILE = os.environ.get("QUIZ_TOKEN_FILE", "/data/opentdb_token.txt")
+_quiz_online_queues: Dict[str, Deque[tuple]] = {
+    "easy": deque(), "medium": deque(), "hard": deque()
+}
+_quiz_online_token: Optional[str] = None
+_quiz_fetch_locks = {key: asyncio.Lock() for key in ("easy", "medium", "hard")}
+
+
+def _opentdb_json(path: str) -> dict:
+    request = urllib.request.Request(
+        OPENTDB_BASE + path,
+        headers={"User-Agent": "ZyadChessBot/1.0 (Telegram quiz game)"},
+    )
+    with urllib.request.urlopen(request, timeout=18) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _get_opentdb_token() -> str:
+    global _quiz_online_token
+    if _quiz_online_token:
+        return _quiz_online_token
+    try:
+        with open(QUIZ_TOKEN_FILE, "r", encoding="utf-8") as handle:
+            saved = handle.read().strip()
+        if saved:
+            _quiz_online_token = saved
+            return saved
+    except OSError:
+        pass
+    data = _opentdb_json("/api_token.php?command=request")
+    token = data.get("token")
+    if data.get("response_code") != 0 or not token:
+        raise RuntimeError("OpenTDB could not issue a session token")
+    _quiz_online_token = str(token)
+    try:
+        os.makedirs(os.path.dirname(QUIZ_TOKEN_FILE), exist_ok=True)
+        with open(QUIZ_TOKEN_FILE, "w", encoding="utf-8") as handle:
+            handle.write(_quiz_online_token)
+    except OSError as exc:
+        log.warning("Could not persist OpenTDB token: %s", exc)
+    return _quiz_online_token
+
+
+async def _translate_opentdb_batch(results: list) -> list:
+    """Translate a batch into natural Arabic while preserving the answer key."""
+    # Keep each model response comfortably below the bot's output-token cap.
+    if len(results) > 10:
+        translated_all = []
+        for offset in range(0, len(results), 10):
+            translated_all.extend(await _translate_opentdb_batch(results[offset:offset + 10]))
+        return translated_all
+    payload = []
+    for index, item in enumerate(results):
+        payload.append({
+            "id": index,
+            "question": unescape(item.get("question", "")),
+            "correct": unescape(item.get("correct_answer", "")),
+            "incorrect": [unescape(x) for x in item.get("incorrect_answers", [])],
+        })
+    prompt = (
+        "Translate these trivia questions and all answer choices into clear, concise Modern Standard Arabic. "
+        "Do not answer or change facts. Preserve every option's meaning. Return ONLY valid JSON array; "
+        "each item must have id, question, correct, incorrect (array). Input:\n" +
+        json.dumps(payload, ensure_ascii=False)
+    )
+    response = await _call_model(
+        gemini_client(), _current_model["name"], False, prompt,
+        "You are a precise quiz translator. Output valid JSON only, no markdown.", None,
+    )
+    raw = _response_text(response)
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+    translated = json.loads(raw)
+    if not isinstance(translated, list) or len(translated) != len(results):
+        raise ValueError("Incomplete Arabic translation batch")
+    by_id = {int(item["id"]): item for item in translated}
+    output = []
+    for index, source in enumerate(results):
+        item = by_id[index]
+        question = str(item["question"]).strip()
+        correct = str(item["correct"]).strip()
+        incorrect = [str(x).strip() for x in item["incorrect"]]
+        if not question or not correct or len(incorrect) != len(source.get("incorrect_answers", [])):
+            raise ValueError("Invalid translated question")
+        options = list(incorrect) + [correct]
+        random.shuffle(options)
+        letters = "أبجد"
+        option_lines = [f"{letters[i]}) {option}" for i, option in enumerate(options)]
+        correct_index = options.index(correct)
+        aliases = [correct, letters[correct_index], str(correct_index + 1),
+                   unescape(source.get("correct_answer", ""))]
+        output.append((
+            question + "\n\n" + "\n".join(option_lines),
+            correct,
+            tuple(aliases),
+        ))
+    return output
+
+
+async def _fetch_opentdb_batch(difficulty: str) -> list:
+    global _quiz_online_token
+    had_token = bool(_quiz_online_token) or os.path.exists(QUIZ_TOKEN_FILE)
+    token = await asyncio.to_thread(_get_opentdb_token)
+    # OpenTDB limits requests to one per five seconds per IP.
+    if not had_token:
+        await asyncio.sleep(5.5)
+    path = f"/api.php?amount=50&difficulty={difficulty}&type=multiple&token={token}"
+    data = await asyncio.to_thread(_opentdb_json, path)
+    if data.get("response_code") == 3:
+        _quiz_online_token = None
+        try:
+            os.remove(QUIZ_TOKEN_FILE)
+        except OSError:
+            pass
+        await asyncio.sleep(5.5)
+        token = await asyncio.to_thread(_get_opentdb_token)
+        await asyncio.sleep(5.5)
+        path = f"/api.php?amount=50&difficulty={difficulty}&type=multiple&token={token}"
+        data = await asyncio.to_thread(_opentdb_json, path)
+    if data.get("response_code") == 4:
+        # All questions in this token have been used; reset it for another pass.
+        await asyncio.sleep(5.5)
+        reset = await asyncio.to_thread(_opentdb_json, f"/api_token.php?command=reset&token={token}")
+        if reset.get("response_code") == 0:
+            await asyncio.sleep(5.5)
+            data = await asyncio.to_thread(_opentdb_json, path)
+    if data.get("response_code") == 5:
+        await asyncio.sleep(5.5)
+        data = await asyncio.to_thread(_opentdb_json, path)
+    if data.get("response_code") != 0 or not data.get("results"):
+        raise RuntimeError(f"OpenTDB response code: {data.get('response_code')}")
+    return await _translate_opentdb_batch(data["results"])
+
+
+async def quiz_next_question(stage_index: int) -> tuple:
+    difficulty = ("easy", "medium", "hard", "hard")[stage_index]
+    queue = _quiz_online_queues[difficulty]
+    if not queue:
+        async with _quiz_fetch_locks[difficulty]:
+            if not queue:
+                try:
+                    fresh = await _fetch_opentdb_batch(difficulty)
+                    queue.extend(fresh)
+                    log.info("Loaded %d live %s quiz questions from OpenTDB", len(fresh), difficulty)
+                except Exception as exc:  # fall back to built-in Arabic questions if API/translation is down
+                    log.warning("OpenTDB quiz fetch failed (%s): %s", difficulty, exc)
+    if queue:
+        return queue.popleft()
+    stage_questions = QUIZ_STAGES[stage_index]["questions"]
+    return random.choice(stage_questions)
 
 
 def quiz_get(chat_id: int) -> Optional[QuizRound]:
@@ -2937,6 +3142,10 @@ def quiz_matches(text: str, round_: QuizRound) -> bool:
     guess = normalize_arabic(text)
     accepted = (round_.answer,) + tuple(round_.aliases)
     return bool(guess) and guess in {normalize_arabic(item) for item in accepted}
+
+
+def quiz_progress(chat_id: int) -> Dict[str, int]:
+    return _quiz_progress.setdefault(chat_id, {"stage": 0, "solved": 0})
 
 
 async def quiz_timeout(bot, chat_id: int, round_id: int) -> None:
@@ -2961,17 +3170,25 @@ async def quiz_start_round(bot, chat_id: int) -> bool:
     state = get_state(chat_id)
     if state.board is not None and not state.board.is_game_over():
         return False
-    choices = [item for item in QUIZ_QUESTIONS if item[0] != _quiz_last.get(chat_id)]
-    question = random.choice(choices or QUIZ_QUESTIONS)
+    progress = quiz_progress(chat_id)
+    stage_index = progress["stage"]
+    stage = QUIZ_STAGES[stage_index]
+    last = _quiz_last.get(chat_id)
+    question = await quiz_next_question(stage_index)
+    if question[0] == last:
+        question = await quiz_next_question(stage_index)
     _quiz_last[chat_id] = question[0]
-    round_ = QuizRound(chat_id, question)
+    round_ = QuizRound(chat_id, question, stage_index)
     _quiz_rounds[chat_id] = round_
     round_.task = asyncio.create_task(quiz_timeout(bot, chat_id, round_.round_id))
     await bot.send_message(
         chat_id,
-        f"🧠 **أسرع إجابة تكسب!**\n\n{round_.question}\n\n"
-        f"أول إجابة صحيحة تاخد نقطة — معاكم {QUIZ_ROUND_SECONDS} ثانية.",
-        parse_mode="Markdown",
+        f"🧠 <b>تحدي المراحل — {stage['name']}</b>\n"
+        f"🏅 المرحلة {stage_index + 1} من {len(QUIZ_STAGES)} | السؤال {progress['solved'] + 1} من {QUIZ_STAGE_GOAL}\n\n"
+        f"{escape(round_.question)}\n\n"
+        f"أول إجابة صحيحة تكسب {stage['points']} نقطة — معاكم {QUIZ_ROUND_SECONDS} ثانية!\n"
+        f"<i>مصدر الأسئلة: Open Trivia Database</i>",
+        parse_mode="HTML",
     )
     return True
 
@@ -2979,14 +3196,26 @@ async def quiz_start_round(bot, chat_id: int) -> bool:
 async def quiz_handle_guess(round_: QuizRound, message, text: str, user, context) -> None:
     if round_.finished or not quiz_matches(text, round_):
         return
-    # Lock the round before awaiting Telegram, so simultaneous correct answers
-    # cannot award more than one point.
     round_.finished = True
     quiz_clear(round_.chat_id)
     name = display_name(user)
-    total = score_award(round_.chat_id, "quiz", user.id, name, 1)
+    stage = QUIZ_STAGES[round_.stage]
+    total = score_award(round_.chat_id, "quiz", user.id, name, stage["points"])
+    progress = quiz_progress(round_.chat_id)
+    progress["solved"] += 1
+    extra = ""
+    if progress["solved"] >= QUIZ_STAGE_GOAL:
+        if progress["stage"] == len(QUIZ_STAGES) - 1:
+            extra = "\n🏆 أسطورة! أنهيت كل المراحل. هنبدأ من جديد!"
+            progress["stage"] = 0
+        else:
+            progress["stage"] += 1
+            next_stage = QUIZ_STAGES[progress["stage"]]
+            extra = f"\n🎉 تخطيت المرحلة! المرحلة التالية: {next_stage['name']} — {next_stage['points']} نقاط للسؤال."
+        progress["solved"] = 0
     await message.reply_text(
-        f"🏆 أسرع واحد! {name} جاوب صح: {round_.answer}\n+1 نقطة | رصيدك في الأسئلة: {total}"
+        f"🏆 إجابة صحيحة يا {name}! الإجابة: {round_.answer}\n"
+        f"+{stage['points']} نقطة | رصيدك في الأسئلة: {total}{extra}"
     )
     await asyncio.sleep(1)
     await quiz_start_round(context.bot, round_.chat_id)
@@ -2997,7 +3226,7 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if chat is None or message is None:
         return
     if quiz_get(chat.id) is not None:
-        await _safe_reply(message, "تحدي الأسئلة شغال بالفعل! أول إجابة صح تكسب.")
+        await _safe_reply(message, "تحدي الأسئلة شغال بالفعل! جاوبوا على السؤال الحالي.")
         return
     if not await quiz_start_round(context.bot, chat.id):
         await _safe_reply(message, "في لعبة تانية شغالة في الجروب، خلصوها الأول.")
@@ -4008,6 +4237,24 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _safe_reply(message, "قفلت الجولة. اكتبوا /spy لو عايزين جولة جديدة.")
 
 
+async def welcome_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Welcome every human member who joins the group."""
+    message = update.effective_message
+    if message is None or not message.new_chat_members:
+        return
+    for member in message.new_chat_members:
+        if member.is_bot:
+            continue
+        name = escape(display_name(member))
+        await message.reply_text(
+            f"🎉 أهلًا وسهلًا بيك يا <b>{name}</b> في الجروب! ❤️\n"
+            "نورتنا! شاركنا اللعب والدردشة، واكتب /games عشان تشوف الألعاب، "
+            "و /help لمعرفة الأوامر."
+            ,
+            parse_mode="HTML",
+        )
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("Update %s caused an error", getattr(update, "update_id", None), exc_info=context.error)
 
@@ -4029,7 +4276,7 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "ابدأ البوت"),
             BotCommand("help", "المساعدة"),
             BotCommand("games", "قائمة الألعاب"),
-            BotCommand("quiz", "لعبة أسرع إجابة"),
+            BotCommand("quiz", "تحدي الأسئلة بالمراحل"),
             BotCommand("top", "ترتيب النقاط لكل الألعاب"),
             BotCommand("ranking", "قائمة ترتيب الأعضاء"),
         ])
@@ -4073,6 +4320,7 @@ def build_application() -> Application:
     app.add_handler(CallbackQueryHandler(on_games_callback, pattern=r"^games:"))
     app.add_handler(CallbackQueryHandler(on_pgn_review_callback, pattern=r"^pgn(?:page)?:"))
     app.add_handler(PollAnswerHandler(on_poll_answer))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_members))
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.Document.ALL, on_pgn_document))
     app.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
