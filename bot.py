@@ -1565,7 +1565,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     geo_round = geo_get(chat.id)
     if geo_round is not None:
         # A round is live: whatever is typed is a guess. A wrong one ends nothing.
-        await geo_handle_guess(geo_round, message, text, user)
+        await geo_handle_guess(geo_round, message, text, user, context)
         return
 
     if is_game_noise(chat.id, message, text):
@@ -2055,8 +2055,8 @@ def geo_pick(chat_id: int, mode: str) -> Tuple[str, Optional[Tuple[str, str, str
 
 
 async def geo_send_photo(bot, chat_id: int, url: str, caption: str) -> Optional[int]:
-    """Send the picture as bytes when we can download it, else let Telegram fetch the url."""
-    data = b""
+    """Download and validate an image; if Telegram rejects it, post the image link instead."""
+    data = None
     try:
         async with httpx.AsyncClient(
             timeout=GEO_IMAGE_TIMEOUT,
@@ -2064,18 +2064,27 @@ async def geo_send_photo(bot, chat_id: int, url: str, caption: str) -> Optional[
             headers={"User-Agent": GEO_USER_AGENT},
         ) as client:
             response = await client.get(url)
-            if response.status_code == 200 and response.content:
+            content_type = response.headers.get("content-type", "").lower()
+            if response.status_code == 200 and response.content and content_type.startswith("image/"):
                 data = response.content
             else:
-                log.info("geo: image answered %s, sending the url instead", response.status_code)
-    except Exception as exc:  # noqa: BLE001 - Telegram can still fetch the url itself
-        log.info("geo: could not download the image (%s), sending the url instead", exc)
+                log.warning(
+                    "geo: unusable image response status=%s content-type=%s url=%s",
+                    response.status_code, content_type, url,
+                )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("geo: image download failed (%s); trying Telegram URL preview", exc)
+
     try:
-        sent = await bot.send_photo(chat_id, photo=data or url, caption=caption)
+        if data:
+            sent = await bot.send_photo(chat_id, photo=InputFile(io.BytesIO(data), filename="geography.jpg"), caption=caption)
+            return getattr(sent, "message_id", None)
     except TelegramError as exc:
-        log.warning("geo: could not send the photo: %s", exc)
-        return None
-    return getattr(sent, "message_id", None)
+        log.warning("geo: Telegram rejected downloaded image: %s", exc)
+
+    # Let the caller try another place with a known-good image rather than
+    # starting a picture quiz with a broken/non-image URL.
+    return None
 
 
 def geo_answer_lines(round_: GeoRound) -> List[str]:
@@ -2089,20 +2098,25 @@ def geo_answer_lines(round_: GeoRound) -> List[str]:
     return lines
 
 
-async def geo_handle_guess(round_: GeoRound, message, text: str, user) -> bool:
-    """A correct answer wins the point; a wrong one changes nothing and ends nothing."""
+async def geo_handle_guess(round_: GeoRound, message, text: str, user, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Accept any plain chat message; first correct guess scores and starts the next round."""
     if not geo_matches(text, round_.answer):
         return False
     name = display_name(user)
     total = geo_award(round_.chat_id, user.id, name, GEO_POINTS_CORRECT)
+    mode = round_.mode
     geo_clear(round_.chat_id)
     lines = [f"🎉 {name} جابها!"]
     lines.extend(geo_answer_lines(round_))
     lines.append(f"معاك {total} نقطة في الجغرافيا.")
     try:
-        await message.reply_text("\n".join(lines))
+        # Send as a normal group message, not a reply to the guess.
+        await context.bot.send_message(round_.chat_id, "\n".join(lines))
     except TelegramError as exc:
         log.warning("geo: could not post the winner: %s", exc)
+
+    # Continue the same game mode automatically after a correct answer.
+    await geo_start_round(context.bot, round_.chat_id, mode)
     return True
 
 
@@ -2125,6 +2139,45 @@ async def geo_timeout(bot, chat_id: int, round_id: int) -> None:
         log.warning("geo: could not post the answer: %s", exc)
 
 
+async def geo_start_round(bot, chat_id: int, mode: str) -> bool:
+    """Start one geography round without needing a command or a replied-to message."""
+    if geo_get(chat_id) is not None or spy_get(chat_id) is not None:
+        return False
+    state = get_state(chat_id)
+    if state.board is not None and not state.board.is_game_over():
+        return False
+    if mode == "flags":
+        caption = (
+            "🌍 علم أي بلد ده؟\n"
+            "اكتبوا اسم البلد. أول واحد يجيبها بياخد نقطة.\n"
+            f"معاكم {GEO_ROUND_SECONDS} ثانية."
+        )
+    else:
+        caption = (
+            "📍 المكان ده في أي بلد؟\n"
+            "اكتبوا اسم البلد. أول واحد يجيبها بياخد نقطة.\n"
+            f"معاكم {GEO_ROUND_SECONDS} ثانية."
+        )
+    # Some Commons filenames can disappear or return an HTML error page.
+    # Silently skip those entries and try a different image before giving up.
+    for attempt in range(15):
+        iso, place, photo_url = geo_pick(chat_id, mode)
+        if await geo_send_photo(bot, chat_id, photo_url, caption):
+            break
+    else:
+        try:
+            await bot.send_message(chat_id, "مش لاقي صورة شغالة دلوقتي. جرّبوا /places أو /flags بعد شوية.")
+        except TelegramError:
+            pass
+        return False
+    round_ = GeoRound(geo_next_id(), chat_id, mode, iso, place, photo_url)
+    _geo_rounds[chat_id] = round_
+    while len(_geo_rounds) > MAX_TRACKED_CHATS:
+        geo_clear(next(iter(_geo_rounds)))
+    round_.task = asyncio.create_task(geo_timeout(bot, chat_id, round_.round_id))
+    return True
+
+
 async def geo_start(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str) -> None:
     chat = update.effective_chat
     message = update.effective_message
@@ -2140,27 +2193,7 @@ async def geo_start(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: st
     if state.board is not None and not state.board.is_game_over():
         await _safe_reply(message, "فيه جيم شطرنج شغال. خلصوه الأول وبعدها نلعب جغرافيا.")
         return
-    iso, place, photo_url = geo_pick(chat.id, mode)
-    if mode == "flags":
-        caption = (
-            "🌍 علم أي بلد ده؟\n"
-            "اكتبوا اسم البلد. أول واحد يجيبها بياخد نقطة.\n"
-            f"معاكم {GEO_ROUND_SECONDS} ثانية."
-        )
-    else:
-        caption = (
-            "📍 المكان ده في أي بلد؟\n"
-            "اكتبوا اسم البلد. أول واحد يجيبها بياخد نقطة.\n"
-            f"معاكم {GEO_ROUND_SECONDS} ثانية."
-        )
-    if not await geo_send_photo(context.bot, chat.id, photo_url, caption):
-        await _safe_reply(message, "مش قادر أنزّل الصورة دلوقتي. جرّبوا تاني بعد شوية.")
-        return
-    round_ = GeoRound(geo_next_id(), chat.id, mode, iso, place, photo_url)
-    _geo_rounds[chat.id] = round_
-    while len(_geo_rounds) > MAX_TRACKED_CHATS:
-        geo_clear(next(iter(_geo_rounds)))
-    round_.task = asyncio.create_task(geo_timeout(context.bot, chat.id, round_.round_id))
+    await geo_start_round(context.bot, chat.id, mode)
 
 
 def geo_menu_keyboard() -> InlineKeyboardMarkup:
