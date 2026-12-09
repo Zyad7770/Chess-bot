@@ -1,0 +1,5 @@
+# Direct dependencies, pinned to versions verified working together on Python 3.11.
+# python-telegram-bot 22.x is async and needs Python >= 3.10.
+python-telegram-bot==22.8
+# Official Google Gemini SDK. 3.x needs Python >= 3.11 (see runtime.txt).
+google-genai==3.8.0
