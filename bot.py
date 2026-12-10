@@ -4902,6 +4902,7 @@ async def welcome_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE
 # and a sent-log so a restart never posts the same prayer twice.
 # --------------------------------------------------------------------------- #
 PRAYER_API_URL = "https://api.aladhan.com/v1/timingsByCity"
+_prayer_last_error: Optional[str] = None  # detailed reason for the latest failed API request
 PRAYER_METHOD = 5                       # Egyptian General Authority of Survey
 PRAYER_CITY = os.environ.get("PRAYER_CITY", "").strip() or "Cairo"
 PRAYER_COUNTRY = os.environ.get("PRAYER_COUNTRY", "").strip() or "Egypt"
@@ -5197,30 +5198,75 @@ def prayer_city_local(tz_name: str):
 
 
 async def prayer_fetch(city: str, country: str) -> Optional[Dict[str, object]]:
-    """Today's timings for one city, cached for the day. None when the call failed."""
+    """Fetch prayer timings and retain a useful diagnostic when the API fails."""
+    global _prayer_last_error
+    _prayer_last_error = None
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             response = await client.get(
                 PRAYER_API_URL,
                 params={"city": city, "country": country, "method": PRAYER_METHOD},
                 headers={"User-Agent": GEO_USER_AGENT},
             )
         if response.status_code != 200:
-            log.warning("prayer: aladhan answered %s for %s", response.status_code, city)
+            _prayer_last_error = (
+                f"استجابة HTTP غير ناجحة: {response.status_code} {response.reason_phrase}. "
+                "قد يكون المصدر متوقفًا مؤقتًا أو رفض الطلب."
+            )
+            log.warning("prayer: Aladhan HTTP %s for %s: %s", response.status_code, city, response.text[:300])
             return None
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            _prayer_last_error = f"الخادم أرسل ردًا ليس JSON صالحًا ({type(exc).__name__})."
+            log.warning("prayer: invalid JSON from Aladhan: %s", exc)
+            return None
+        if not isinstance(payload, dict):
+            _prayer_last_error = "صيغة رد خدمة المواقيت غير متوقعة."
+            return None
+        api_code = payload.get("code")
+        if api_code not in (None, 200):
+            api_status = str(payload.get("status") or "بدون وصف")
+            api_data = payload.get("data")
+            detail = str(api_data or api_status)[:240]
+            _prayer_last_error = f"خدمة المواقيت رفضت الطلب (code={api_code}، status={api_status}). {detail}"
+            log.warning("prayer: Aladhan API error for %s: %s", city, _prayer_last_error)
+            return None
         data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            _prayer_last_error = "الخدمة لم تُرجع بيانات مواقيت بصيغة صحيحة."
+            return None
         timings = data.get("timings") or {}
         meta = data.get("meta") or {}
-        if not timings.get("Fajr"):
-            log.warning("prayer: aladhan returned no timings for %s", city)
+        if not isinstance(timings, dict) or not timings.get("Fajr"):
+            _prayer_last_error = "تم الاتصال بالخدمة، لكن لم تصل مواقيت الصلاة. راجع اسم المدينة والبلد."
+            log.warning("prayer: no timings in Aladhan response for %s, %s", city, country)
             return None
+        missing = [name for key, name in PRAYER_NAMES if not timings.get(key)]
+        if missing:
+            _prayer_last_error = "الرد ناقص؛ المواقيت غير المتاحة: " + "، ".join(missing)
+            log.warning("prayer: incomplete timings from Aladhan for %s: %s", city, missing)
+            return None
+        _prayer_last_error = None
         return {
             "timings": {key: str(timings.get(key, ""))[:5] for key, _name in PRAYER_NAMES},
-            "tz": (meta.get("timezone") or "Africa/Cairo"),
+            "tz": (meta.get("timezone") or "Africa/Cairo") if isinstance(meta, dict) else "Africa/Cairo",
         }
+    except httpx.TimeoutException as exc:
+        _prayer_last_error = "انتهت مهلة الاتصال بعد 15 ثانية (Timeout). السيرفر لم يرد في الوقت المحدد."
+        log.warning("prayer: Aladhan timeout for %s: %s", city, exc)
+        return None
+    except httpx.ConnectError as exc:
+        _prayer_last_error = "تعذر إنشاء اتصال بخادم المواقيت (ConnectError). افحص الإنترنت أو DNS أو إعدادات الاستضافة."
+        log.warning("prayer: Aladhan connection error for %s: %s", city, exc)
+        return None
+    except httpx.RequestError as exc:
+        _prayer_last_error = f"خطأ أثناء طلب المواقيت: {type(exc).__name__}: {str(exc)[:180]}"
+        log.warning("prayer: Aladhan request error for %s: %s", city, exc)
+        return None
     except Exception as exc:  # noqa: BLE001 - a failed call must never kill the ticker
-        log.warning("prayer: could not reach aladhan for %s (%s)", city, exc)
+        _prayer_last_error = f"خطأ غير متوقع: {type(exc).__name__}: {str(exc)[:180]}"
+        log.exception("prayer: unexpected fetch failure for %s", city)
         return None
 
 
@@ -5393,10 +5439,13 @@ async def cmd_prayer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         country = str(settings.get("country") or PRAYER_COUNTRY)
         timings_data = await prayer_fetch(city, country)
         if timings_data is None:
+            detail = _prayer_last_error or "لم يحدد النظام سبب الفشل؛ راجع سجل تشغيل البوت (logs)."
             await _safe_reply(
                 message,
-                f"❌ فشل الاتصال بمصدر المواقيت.\nالمدينة: {city} — {country}\n"
-                "راجع اتصال البوت بالإنترنت أو اسم المدينة، ثم جرّب /prayer check مرة أخرى."
+                f"❌ فشل جلب مواقيت الصلاة.\n"
+                f"📍 المدينة: {city} — {country}\n"
+                f"🔎 تفاصيل الخطأ: {detail}\n\n"
+                "جرّب مرة أخرى بعد قليل. لو استمر الخطأ، ابعت للمطور نص التفاصيل وسجل التشغيل."
             )
             return
         _prayer_cache[f"{city}|{country}"] = timings_data
@@ -5415,7 +5464,12 @@ async def cmd_prayer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         found = await prayer_fetch(city, country)
         if found is None:
-            await _safe_reply(message, f"مش لاقي مواقيت لـ {city}. راجع الاسم أو جرّب بلد تانية.")
+            detail = _prayer_last_error or "لم يحدد النظام سبب الفشل."
+            await _safe_reply(
+                message,
+                f"مش قادر أجيب مواقيت {city} — {country}.\n"
+                f"🔎 تفاصيل الخطأ: {detail}"
+            )
             return
         settings["city"] = city
         settings["country"] = country
