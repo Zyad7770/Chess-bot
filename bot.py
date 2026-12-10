@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import functools
+import glob
 import hashlib
 import shutil
 import io
@@ -194,9 +195,39 @@ except ValueError:
 ENGINE_TIMEOUT = 20.0
 
 # ---- local Stockfish, used only by the PGN analyser (never by live games) ----
-# Railway's Python image has no engine binary: without STOCKFISH_PATH (or a
-# stockfish on PATH) /analyze explains that instead of failing.
-STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "").strip() or shutil.which("stockfish") or ""
+# Railway's Python image ships no engine binary. nixpacks.toml can install one
+# ([phases.setup] nixPkgs = ["stockfish"]); the binary then lives under /nix/store
+# and is not always on PATH, so every known home is probed instead of guessing.
+STOCKFISH_CANDIDATES = (
+    "/usr/games/stockfish",        # Debian/Ubuntu package: aptPkgs = ["stockfish"]
+    "/usr/bin/stockfish",
+    "/usr/local/bin/stockfish",
+    "/opt/stockfish/stockfish",
+    "/app/stockfish/stockfish",    # dropped into the repo by hand
+)
+
+
+def find_stockfish() -> str:
+    """First usable engine binary on this host, or "" when there is none."""
+    candidates = []
+    wanted = os.environ.get("STOCKFISH_PATH", "").strip()
+    if wanted:
+        candidates.append(wanted)
+    on_path = shutil.which("stockfish")
+    if on_path:
+        candidates.append(on_path)
+    candidates.extend(STOCKFISH_CANDIDATES)
+    candidates.extend(sorted(glob.glob("/nix/store/*stockfish*/bin/stockfish"), reverse=True))
+    for path in candidates:
+        try:
+            if path and os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        except OSError:
+            continue
+    return ""
+
+
+STOCKFISH_PATH = find_stockfish()
 PGN_ANALYSIS_DEPTH = max(8, min(20, int(os.environ.get("PGN_ANALYSIS_DEPTH", "12"))))
 _PGN_REVIEW_MAX_SESSIONS = 30
 _PGN_MOVES_PER_PAGE = 20
@@ -345,7 +376,7 @@ def allowed_handler(handler):
 class ChatState:
     __slots__ = (
         "history", "reply_times", "last_hash", "last_hash_at", "last_notice_at",
-        "board", "thinking", "last_chime_at", "level", "human_color", "analyse_wait",
+        "board", "thinking", "last_chime_at", "level", "human_color", "analyse_wait", "analyse_user",
     )
 
     def __init__(self) -> None:
@@ -353,7 +384,8 @@ class ChatState:
         self.board: Optional["chess.Board"] = None   # live game for this chat
         self.level: int = CHESS_DEFAULT_LEVEL        # strength of the bot's side
         self.human_color: bool = True                # chess.WHITE unless the menu dealt black
-        self.analyse_wait: float = 0.0               # monotonic time we asked for a game to analyse
+        self.analyse_wait: float = 0.0               # monotonic deadline: waiting for a game
+        self.analyse_user: Optional[int] = None      # only this user's next message counts
         self.thinking: bool = False                  # engine is moving
         self.reply_times: Deque[float] = deque(maxlen=RATE_LIMIT_REPLIES + 1)
         self.last_hash: Optional[str] = None
@@ -1746,7 +1778,9 @@ async def on_chess_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     if action == "an":
-        get_state(query.message.chat.id).analyse_wait = time.monotonic()
+        state = get_state(query.message.chat.id)
+        state.analyse_wait = time.monotonic() + ANALYSE_WAIT_SECONDS
+        state.analyse_user = getattr(getattr(query, "from_user", None), "id", None)
         await query.message.reply_text(ANALYSE_HELP)
         return
     if action == "play":
@@ -1862,6 +1896,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     text = (message.text or message.caption or "").strip()
     if not text:
+        quoted = message.reply_to_message      # a tap-reply on a forwarded link sends no text
+        quoted_text = ((getattr(quoted, "text", None) or getattr(quoted, "caption", None)) or "").strip() \
+            if quoted is not None else ""
+        if quoted_text and ("http://" in quoted_text or "https://" in quoted_text or looks_like_pgn(quoted_text)):
+            text = quoted_text
+    if not text:
         return
     raw_text = text                      # a pasted PGN keeps its line breaks; strip_mention does not
 
@@ -1876,14 +1916,20 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     state = get_state(chat.id)
     now = time.monotonic()
 
-    # ---- the analyse prompt is open: a pasted PGN or a game link is the answer
+    # ---- the analyse prompt is open: this user's next message is the game
     if state.analyse_wait:
-        if now - state.analyse_wait > ANALYSE_WAIT_SECONDS:
+        if now >= state.analyse_wait:
             state.analyse_wait = 0.0
+            state.analyse_user = None
+        elif state.analyse_user is not None and user.id != state.analyse_user:
+            state.analyse_wait = 0.0            # somebody else took the chat over
+            state.analyse_user = None
         elif looks_like_pgn(raw_text) or "lichess.org" in text or "chess.com" in text \
-                or text.startswith(("http://", "https://")):
-            state.analyse_wait = 0.0
-            await handle_analysis_input(message, context, raw_text[:ANALYSE_MAX_CHARS])
+                or text.startswith(("http://", "https://")) or message.document is not None:
+            done = await handle_analysis_input(message, context, raw_text[:ANALYSE_MAX_CHARS])
+            if done:                            # a failed attempt keeps the window open to retry
+                state.analyse_wait = 0.0
+                state.analyse_user = None
             return
 
     # ---- chess: while a game is live, a plain move is enough (no mention needed)
@@ -3439,6 +3485,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if get_state(chat.id).analyse_wait:
         get_state(chat.id).analyse_wait = 0.0
+        get_state(chat.id).analyse_user = None
         await _safe_reply(message, "تمام، لغيت التحليل. ابعت /games لو عايز ترجع للشطرنج.")
         return
     if geo_get(chat.id) is not None:
@@ -3568,15 +3615,21 @@ _PGN_REVIEW_SESSIONS: "OrderedDict[str, dict]" = OrderedDict()
 # --------------------------------------------------------------------------- #
 # Chess analysis: a pasted PGN, a .pgn link, a Lichess or Chess.com game link
 # --------------------------------------------------------------------------- #
-ANALYSE_WAIT_SECONDS = 600              # how long a "send me the game" tap stays open
+ANALYSE_WAIT_SECONDS = 180              # how long a "send me the game" tap stays open
 ANALYSE_MAX_CHARS = 200_000             # a PGN longer than this is not a game, it is an attack
 PGN_URL_TIMEOUT = 25.0
+LICHESS_IMPORT_URL = "https://lichess.org/api/import"
+LICHESS_IMPORT_TIMEOUT = 20.0
+LICHESS_IMPORT_GAP = 15.0               # Lichess answers 429 when asked twice in a burst
+_LICHESS_LINKS: "OrderedDict[str, str]" = OrderedDict()   # sha1(pgn) -> lichess url
+_LICHESS_LAST_CALL = [0.0]
 HTTP_USER_AGENT = "chess-club-bot/1.0 (+telegram chess club bot)"
 LICHESS_EXPORT_URL = "https://lichess.org/game/export/{game_id}"
 CHESSCOM_CALLBACK_URL = "https://www.chess.com/callback/live/game/{game_id}"
 CHESSCOM_ARCHIVE_URL = "https://api.chess.com/pub/player/{user}/games/{year}/{month}"
 LICHESS_GAME_RE = re.compile(r"lichess\.org/(?:game/export/)?([A-Za-z0-9]{8})(?:[/#?]|$)")
-CHESSCOM_GAME_RE = re.compile(r"chess\.com/(?:game/)?(?:live|daily)/(\d+)")
+# Chess.com uses both /game/live/<id> and /live/game/<id> (and the daily twins)
+CHESSCOM_GAME_RE = re.compile(r"chess\.com/(?:(?:game/)?(?:live|daily)/|(?:live|daily)/game/)(\d+)")
 # lichess.org/<word> is a page, not a game: these are the words we must not treat as ids
 _LICHESS_PAGES = {
     "analysis", "practice", "training", "broadcast", "streamer", "tournament", "swiss",
@@ -3587,7 +3640,7 @@ _LICHESS_PAGES = {
     "stats", "signup", "login", "faq", "ads", "terms", "privacy",
 }
 ANALYSE_HELP = (
-    "🔍 ابعتلي المباراة اللي عايز أحللها، بأي طريقة من دول:\n"
+    "🔍 ابعتلي المباراة اللي عايز أحللها خلال ٣ دقايق، بأي طريقة من دول:\n"
     "• الصق نص الـPGN هنا على طول\n"
     "• لينك مباراة على Lichess\n"
     "• لينك مباراة على Chess.com\n"
@@ -3619,34 +3672,98 @@ async def _http_get_text(url: str, headers: Optional[Dict[str, str]] = None, tim
         return 0, "", ""
 
 
+def _remember_lichess_link(key: str, url: str) -> None:
+    _LICHESS_LINKS[key] = url
+    while len(_LICHESS_LINKS) > 50:
+        _LICHESS_LINKS.popitem(last=False)
+
+
+async def lichess_import_link(pgn_text: str):
+    """(url, error): a shareable Lichess game page with the engine on it, or words saying why not.
+
+    Lichess /api/import answers 200 {"id": ..., "url": ...} when asked for JSON, and
+    303 + Location: /game/<id> otherwise. The same PGN always comes back with the same
+    game id, so a link is cached and never re-imported.
+    """
+    key = hashlib.sha1((pgn_text or "").strip().encode("utf-8")).hexdigest()
+    cached = _LICHESS_LINKS.get(key)
+    if cached:
+        return cached, None
+    if LICHESS_IMPORT_GAP - (time.time() - _LICHESS_LAST_CALL[0]) > 0:
+        return None, "Lichess بيطلب وقفة صغيرة بين الطلبات، فمش هعمل لينك دلوقتي."
+    _LICHESS_LAST_CALL[0] = time.time()
+    try:
+        async with httpx.AsyncClient(
+            timeout=LICHESS_IMPORT_TIMEOUT,
+            follow_redirects=False,
+            headers={"User-Agent": HTTP_USER_AGENT, "Accept": "application/json"},
+        ) as client:
+            response = await client.post(LICHESS_IMPORT_URL, data={"pgn": pgn_text})
+    except Exception as exc:  # noqa: BLE001 - a dead network is a sentence, not a crash
+        log.warning("lichess import failed: %s", exc)
+        return None, "مش قادر أوصل لـ Lichess دلوقتي (مشكلة شبكة)."
+    if response.status_code == 429:
+        return None, "Lichess مش سامح بطلبات كتير دلوقتي (كود 429). جرّب تاني بعد دقيقة."
+    if response.status_code in (301, 302, 303, 307, 308):
+        location = response.headers.get("location") or ""
+        found = re.search(r"/game/([A-Za-z0-9]{8})", location) or re.search(
+            r"lichess\.org/([A-Za-z0-9]{8})", location
+        )
+        if not found:
+            return None, "Lichess قبل المباراة بس مارجّعش لينك صالح."
+        url = f"https://lichess.org/{found.group(1)}"
+        _remember_lichess_link(key, url)
+        return url, None
+    if response.status_code != 200:
+        return None, f"Lichess رفض طلب الاستيراد (كود {response.status_code})."
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, "Lichess رجّع رد مش مفهوم."
+    game_id = str(payload.get("id") or "").strip()
+    if not game_id:
+        return None, "Lichess قبل المباراة بس مارجّعش كود مباراة."
+    url = str(payload.get("url") or "").strip() or f"https://lichess.org/{game_id}"
+    _remember_lichess_link(key, url)
+    return url, None
+
+
 async def _chesscom_pgn(game_id: str):
     """Chess.com has no single-game PGN endpoint: read the game, then its player's monthly archive."""
     status, _ctype, body = await _http_get_text(
         CHESSCOM_CALLBACK_URL.format(game_id=game_id), {"Accept": "application/json"}
     )
     if status == 0:
-        return None, "مش قادر أوصل لـ Chess.com دلوقتي (مشكلة شبكة). جرّب تاني بعد شوية."
+        return None, f"مش قادر أوصل لـ Chess.com دلوقتي (مشكلة شبكة) — المباراة {game_id}. جرّب تاني بعد شوية."
+    if status == 404:
+        return None, (
+            f"Chess.com مش لاقي مباراة بالكود {game_id} (404). "
+            "ممكن تكون لسه مخلصتش أو الكود ناقص. افتح المباراة ونزّل الـPGN من زرار Download وابعتهولي."
+        )
     if status != 200:
         return None, (
-            f"Chess.com مش راضي يديني بيانات المباراة دي (كود {status}). "
+            f"Chess.com رفض طلب بيانات المباراة {game_id} (كود {status}). "
             "نزّل الـPGN من زرار Download في صفحة المباراة وابعتهولي، أو ابعت لينك Lichess."
         )
     try:
         headers = (json.loads(body).get("game") or {}).get("pgnHeaders") or {}
     except ValueError:
-        return None, "Chess.com رجّع رد مش مفهوم، مش قادر أطلع منه المباراة."
+        return None, f"Chess.com رجّع رد مش مفهوم للمباراة {game_id}، مش قادر أطلع منها حاجة."
     white = str(headers.get("White") or "").strip()
     date = str(headers.get("Date") or "").strip()
     if not white or len(date) < 7 or not date[:4].isdigit() or not date[5:7].isdigit():
-        return None, "مش قادر أعرف اللاعب والتاريخ من لينك Chess.com ده، فمش هعرف أجيب المباراة."
+        return None, (
+            f"عرفت المباراة {game_id} على Chess.com بس مش قادر أطلع منها اسم اللاعب والتاريخ، "
+            "فمش هعرف أجيب الـPGN. نزّله من صفحة المباراة وابعتهولي."
+        )
     status, _ctype, body = await _http_get_text(
         CHESSCOM_ARCHIVE_URL.format(user=white, year=date[:4], month=date[5:7]),
         {"Accept": "application/json"},
     )
     if status == 0:
-        return None, "مش قادر أوصل لأرشيف Chess.com دلوقتي (مشكلة شبكة). جرّب تاني."
+        return None, f"مش قادر أوصل لأرشيف Chess.com دلوقتي (مشكلة شبكة) — المباراة {game_id}."
     if status != 200:
-        return None, f"مش قادر أجيب أرشيف مباريات {white} من Chess.com (كود {status})."
+        return None, f"مش قادر أجيب أرشيف مباريات {white} من Chess.com (كود {status}) للمباراة {game_id}."
     try:
         games = json.loads(body).get("games") or []
     except ValueError:
@@ -3657,8 +3774,9 @@ async def _chesscom_pgn(game_id: str):
             if looks_like_pgn(pgn):
                 return pgn, None
     return None, (
-        f"لقيت أرشيف {white} بس المباراة دي مش جوّاه (ممكن تكون أقدم من الشهر ده). "
-        "نزّل الـPGN من صفحة المباراة وابعتهولي."
+        f"لقيت أرشيف {white} لشهر {date[:7]} ({len(games)} مباراة) بس المباراة {game_id} مش جوّاه — "
+        "يعني غالبًا لسه مخلصتش أو الكود مش بتاع الشهر ده. "
+        "نزّل الـPGN من صفحة المباراة وابعتهولي، أو ابعت لينك Lichess."
     )
 
 
@@ -3799,10 +3917,10 @@ async def analyse_pgn_text(message, pgn_text: str) -> None:
     """Parse, grade and publish one game. Used by the document upload, /analyze text and the menu."""
     if chess is None:
         await _safe_reply(message, "الشطرنج مش متاح على السيرفر دلوقتي.")
-        return
+        return False
     if len(pgn_text or "") > ANALYSE_MAX_CHARS:
         await _safe_reply(message, "المباراة دي كبيرة أوي على التحليل. ابعت ملف أصغر.")
-        return
+        return False
     try:
         game = chess.pgn.read_game(io.StringIO(pgn_text))
     except Exception as exc:  # noqa: BLE001 - bad text is a sentence, not a crash
@@ -3810,20 +3928,28 @@ async def analyse_pgn_text(message, pgn_text: str) -> None:
         game = None
     if game is None or not list(game.mainline_moves()):
         await _safe_reply(message, "مش قادر أقرأ المباراة دي كـPGN. اتأكد إن فيها النقلات.")
-        return
+        return False
     variant = (game.headers.get("Variant") or "Standard").strip()
     if variant.lower() not in ("standard", "chess", "standard chess"):
         await _safe_reply(message, f"المباراة دي نوعها «{variant}» — أنا بحلل شطرنج عادي بس.")
-        return
+        return False
     await _safe_reply(message, "♟️ استلمت المباراة! بحلل كل نقلة... استنى شوية.")
-    moves = await grade_moves_stockfish(game)
-    engine_used = "stockfish"
+    # The Lichess link is a bonus, so it is fetched while the grading runs, and a
+    # failure there never stops the summary from being published.
+    lichess_task = asyncio.create_task(lichess_import_link(pgn_text))
+    try:
+        moves = await grade_moves_stockfish(game)
+        engine_used = "stockfish"
+        if not moves:
+            moves = await asyncio.to_thread(grade_moves_local, game)
+            engine_used = "local"
+    except BaseException:
+        lichess_task.cancel()
+        raise
     if not moves:
-        moves = await asyncio.to_thread(grade_moves_local, game)
-        engine_used = "local"
-    if not moves:
+        lichess_task.cancel()
         await _safe_reply(message, "المباراة مفيهاش نقلات أقدر أحللها.")
-        return
+        return False
     counts = pgn_counts(moves)
     token = f"{int(time.time())%1000000:x}{random.randrange(0x100000):05x}"
     _PGN_REVIEW_SESSIONS[token] = {"moves": moves, "created": time.time()}
@@ -3846,15 +3972,34 @@ async def analyse_pgn_text(message, pgn_text: str) -> None:
         f"اضغط على أي نقلة عشان تشوف صورة الرقعة بعدها وأفضل نقلة."
     )
     await message.reply_text(summary, parse_mode="HTML", reply_markup=_pgn_review_keyboard(token, moves, 0))
+    # The summary is already out, so the Lichess link follows in its own message:
+    # a slow or rate-limited import can never hold up the analysis itself.
+    try:
+        lichess_url, lichess_error = await lichess_task
+    except Exception as exc:  # noqa: BLE001 - the link is optional, the summary is not
+        log.warning("lichess link failed: %s", exc)
+        lichess_url, lichess_error = None, None
+    if lichess_url:
+        await _safe_reply(
+            message,
+            "🔗 <b>تحليل Lichess كامل</b> (Stockfish بيقيّم كل نقلة):\n"
+            f"{escape(lichess_url)}\n"
+            "افتح اللينك، وتحت البورد في تبويب Computer analysis اضغط "
+            "«ANALYZE ON YOUR DEVICE» — التقييم قدام كل نقلة، وتقدر تنقّل بالأسهم.",
+            parse_mode="HTML",
+        )
+    elif lichess_error:
+        await _safe_reply(message, f"🔗 لينك Lichess مش متاح دلوقتي: {lichess_error}")
+    return True
 
 
-async def handle_analysis_input(message, context, text: str) -> None:
-    """A pasted PGN, a link, or a reply to the analyse prompt."""
+async def handle_analysis_input(message, context, text: str) -> bool:
+    """A pasted PGN or a link. True when a game was actually analysed, so the caller knows to stop waiting."""
     pgn_text, error = await resolve_game_pgn(text)
     if pgn_text is None:
-        await _safe_reply(message, error or ANALYSE_INPUT_ERROR)
-        return
-    await analyse_pgn_text(message, pgn_text)
+        await _safe_reply(message, (error or ANALYSE_INPUT_ERROR) + "\n(لسه مستنيك، ابعت المحاولة التانية.)")
+        return False
+    return await analyse_pgn_text(message, pgn_text)
 
 
 async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5192,7 +5337,9 @@ def prayer_status_text(chat_id: int) -> str:
         "/prayer on — شغّل الأذان\n"
         "/prayer off — اقفله\n"
         "/prayer city Cairo — غيّر المدينة (اكتبها إنجليزي، والأفضل معاها البلد: /prayer city Cairo, Egypt)\n"
-        "/prayer test — يبعتلك رسالة الفجر بتاعة النهاردة هنا كمعاينة، من غير ما يتسجل إنها اتبعتت"
+        "/prayer test — يجرّب رسائل الصلوات الخمس من غير التأثير على التنبيهات الحقيقية\n"
+        "/prayer test الفجر — يجرّب صلاة واحدة\n"
+        "/prayer check — يفحص الاتصال ويعرض مواقيت الصلاة المحمّلة"
     )
 
 
@@ -5214,7 +5361,49 @@ async def cmd_prayer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await _safe_reply(message, "قفلت الأذان في الجروب. ترجع بأي وقت بـ /prayer on.")
         return
     if action in ("test", "تجربة", "preview"):
-        await _safe_reply(message, prayer_preview_text(chat.id))
+        # A test never writes to the sent log, so it cannot suppress a real alert.
+        requested = parts[2].strip().lower() if len(parts) > 2 else "all"
+        aliases = {
+            "الفجر": "Fajr", "fajr": "Fajr",
+            "الظهر": "Dhuhr", "ظهر": "Dhuhr", "dhuhr": "Dhuhr", "zuhr": "Dhuhr",
+            "العصر": "Asr", "asr": "Asr",
+            "المغرب": "Maghrib", "مغرب": "Maghrib", "maghrib": "Maghrib",
+            "العشاء": "Isha", "عشاء": "Isha", "isha": "Isha",
+            "الكل": "all", "all": "all",
+        }
+        selected = aliases.get(requested)
+        if selected is None:
+            await _safe_reply(
+                message,
+                "اختار صلاة صحيحة: الفجر أو الظهر أو العصر أو المغرب أو العشاء.\n"
+                "أو استخدم /prayer test all لتجربة الخمس صلوات."
+            )
+            return
+        tests = [(key, name) for key, name in PRAYER_NAMES if selected == "all" or key == selected]
+        day = prayer_day(chat.id)
+        for key, name in tests:
+            preview = (
+                f"🧪 اختبار تجريبي — {name} (مش أذان حقيقي، ومش هيتسجل كتنبيه مُرسل)\n\n"
+                + prayer_text(key, name, chat.id, day)
+            )
+            await _safe_reply(message, preview)
+        return
+    if action in ("check", "فحص", "status"):
+        city = str(settings.get("city") or PRAYER_CITY)
+        country = str(settings.get("country") or PRAYER_COUNTRY)
+        timings_data = await prayer_fetch(city, country)
+        if timings_data is None:
+            await _safe_reply(
+                message,
+                f"❌ فشل الاتصال بمصدر المواقيت.\nالمدينة: {city} — {country}\n"
+                "راجع اتصال البوت بالإنترنت أو اسم المدينة، ثم جرّب /prayer check مرة أخرى."
+            )
+            return
+        _prayer_cache[f"{city}|{country}"] = timings_data
+        lines = [f"✅ الاتصال بمصدر المواقيت ناجح", f"📍 {city} — {country}", "", "مواقيت اليوم:"]
+        lines.extend(f"• {name}: {timings_data['timings'].get(key, 'غير متاح')}" for key, name in PRAYER_NAMES)
+        lines.append("\nالتنبيهات: " + ("شغالة ✅" if settings.get("enabled") else "متوقفة ❌"))
+        await _safe_reply(message, "\n".join(lines))
         return
     if action in ("city", "المدينة") and len(parts) > 2:
         wanted = parts[2].strip()
@@ -5269,6 +5458,10 @@ async def post_init(app: Application) -> None:
         len(_stickers),
         _current_model["name"],
         ",".join(FALLBACK_MODELS) or "-",
+    )
+    log.info(
+        "stockfish: %s",
+        STOCKFISH_PATH or "not found - PGN analysis falls back to the built-in search",
     )
     try:
         await app.bot.set_my_commands(list(MENU_COMMANDS))
