@@ -345,12 +345,14 @@ def allowed_handler(handler):
 class ChatState:
     __slots__ = (
         "history", "reply_times", "last_hash", "last_hash_at", "last_notice_at",
-        "board", "thinking", "last_chime_at",
+        "board", "thinking", "last_chime_at", "level", "human_color",
     )
 
     def __init__(self) -> None:
         self.history: Deque[Dict[str, str]] = deque(maxlen=MAX_MEMORY_MESSAGES)
         self.board: Optional["chess.Board"] = None   # live game for this chat
+        self.level: int = CHESS_DEFAULT_LEVEL        # strength of the bot's side
+        self.human_color: bool = True                # chess.WHITE unless the menu dealt black
         self.thinking: bool = False                  # engine is moving
         self.reply_times: Deque[float] = deque(maxlen=RATE_LIMIT_REPLIES + 1)
         self.last_hash: Optional[str] = None
@@ -1047,19 +1049,20 @@ def _coerce_engine_move(board: "chess.Board", raw) -> Optional["chess.Move"]:
     return None
 
 
-async def _chessvox_move(board: "chess.Board") -> Optional[str]:
+async def _chessvox_move(board: "chess.Board", depth: int) -> Optional[str]:
     async with httpx.AsyncClient(timeout=ENGINE_TIMEOUT) as client:
-        response = await client.get(CHESSVOX_URL, params={"fen": board.fen(), "depth": ENGINE_DEPTH})
+        response = await client.get(CHESSVOX_URL, params={"fen": board.fen(), "depth": depth})
         response.raise_for_status()
         payload = response.json()
     best = payload.get("bestMove") or {}
     return best.get("uci") or best.get("san")
 
 
-async def _stockfish_online_move(board: "chess.Board") -> Optional[str]:
+async def _stockfish_online_move(board: "chess.Board", depth: int) -> Optional[str]:
+    # this endpoint refuses anything under 6 or over 15 ("Depth must be greater than 5")
     async with httpx.AsyncClient(timeout=ENGINE_TIMEOUT) as client:
         response = await client.get(
-            STOCKFISH_ONLINE_URL, params={"fen": board.fen(), "depth": min(ENGINE_DEPTH, 15)}
+            STOCKFISH_ONLINE_URL, params={"fen": board.fen(), "depth": max(6, min(15, depth))}
         )
         response.raise_for_status()
         payload = response.json()
@@ -1068,7 +1071,8 @@ async def _stockfish_online_move(board: "chess.Board") -> Optional[str]:
     return payload.get("bestmove")
 
 
-async def _lichess_cloud_move(board: "chess.Board") -> Optional[str]:
+async def _lichess_cloud_move(board: "chess.Board", depth: int = ENGINE_DEPTH) -> Optional[str]:
+    """Cloud eval is one fixed strength: it takes a depth and ignores it."""
     async with httpx.AsyncClient(timeout=ENGINE_TIMEOUT) as client:
         response = await client.get(LICHESS_CLOUD_URL, params={"fen": board.fen(), "multiPv": 1})
         if response.status_code == 404:
@@ -1088,11 +1092,12 @@ ENGINES = (
 )
 
 
-async def engine_best_move(board: "chess.Board"):
-    """First engine that answers with a legal move wins; second endpoint is the fallback."""
+async def engine_best_move(board: "chess.Board", depth: Optional[int] = None):
+    """First engine that answers with a legal move wins; the next endpoint is the fallback."""
+    wanted = ENGINE_DEPTH if depth is None else max(1, min(16, int(depth)))
     for name, fetch in ENGINES:
         try:
-            raw = await fetch(board)
+            raw = await fetch(board, wanted)
         except Exception as exc:  # noqa: BLE001 - try the next engine
             log.warning("engine %s failed: %s", name, exc)
             continue
@@ -1104,15 +1109,108 @@ async def engine_best_move(board: "chess.Board"):
     return None, ""
 
 
-def result_text(board: "chess.Board") -> str:
+# ---- chess strength levels ------------------------------------------------ #
+# A live game never uses a local Stockfish (Railway's Python image has no
+# binary), so a level is not an Elo dial on the engine. It is two things the bot
+# controls itself: how deep it looks, and how often it throws a weak move on
+# purpose. Levels 1-3 search inside this file; 4-5 ask the public endpoint for a
+# fixed depth. The numbers on the buttons are a rough translation of that
+# behaviour, not a measurement of the endpoint.
+CHESS_LEVELS: Tuple[Dict[str, object], ...] = (
+    {"label": "\U0001F423 \u0645\u0628\u062a\u062f\u0626 \u062e\u0627\u0644\u0635", "elo": "~500", "plies": 1, "depth": 0, "blunder": 0.65},
+    {"label": "\U0001F642 \u0645\u0628\u062a\u062f\u0626", "elo": "~800", "plies": 1, "depth": 0, "blunder": 0.25},
+    {"label": "\U0001F610 \u0645\u062a\u0648\u0633\u0637", "elo": "~1100", "plies": 2, "depth": 0, "blunder": 0.08},
+    {"label": "\U0001F60E \u0642\u0648\u064a", "elo": "~1600", "plies": 2, "depth": 6, "blunder": 0.15},
+    {"label": "\U0001F525 \u0645\u062d\u062a\u0631\u0641", "elo": "~2000", "plies": 3, "depth": 12, "blunder": 0.0},
+)
+CHESS_DEFAULT_LEVEL = 2          # off-menu games: the middle level
+PIECE_VALUES: Dict[object, int] = {} if chess is None else {
+    chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
+    chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0,
+}
+_LOCAL_NODE_CAP = 40000
+
+
+def _material_for(board: "chess.Board", color: bool) -> int:
+    score = 0
+    for piece_type, value in PIECE_VALUES.items():
+        score += value * (len(board.pieces(piece_type, color)) - len(board.pieces(piece_type, not color)))
+    return score
+
+
+def _local_search(board: "chess.Board", plies: int, alpha: int, beta: int, counter: List[int]) -> int:
+    """Negamax on material only: a real opponent, cheap enough to run in Python."""
+    if plies <= 0 or board.is_game_over():
+        return _material_for(board, board.turn)
+    counter[0] += 1
+    if counter[0] > _LOCAL_NODE_CAP:
+        return _material_for(board, board.turn)
+    moves = list(board.legal_moves)
+    moves.sort(key=lambda move: 1 if board.is_capture(move) else 0, reverse=True)
+    best = -10 ** 9
+    for move in moves:
+        board.push(move)
+        try:
+            score = -_local_search(board, plies - 1, -beta, -alpha, counter)
+        finally:
+            board.pop()
+        if score > best:
+            best = score
+        if best > alpha:
+            alpha = best
+        if alpha >= beta:
+            break
+    return best
+
+
+def local_best_move(board: "chess.Board", plies: int):
+    """The bot's own shallow move. Ties break at random so no two games repeat."""
+    if chess is None or board is None:
+        return None
+    best_score = -10 ** 9
+    best_moves: List["chess.Move"] = []
+    counter = [0]
+    for move in board.legal_moves:
+        board.push(move)
+        try:
+            score = -_local_search(board, max(0, plies - 1), -10 ** 9, 10 ** 9, counter)
+        finally:
+            board.pop()
+        if score > best_score:
+            best_score, best_moves = score, [move]
+        elif score == best_score:
+            best_moves.append(move)
+    return random.choice(best_moves) if best_moves else None
+
+
+async def pick_bot_move(board: "chess.Board", level_index: int):
+    """One move at the chosen level. Never raises, never returns an illegal move."""
+    if not 0 <= level_index < len(CHESS_LEVELS):
+        level_index = CHESS_DEFAULT_LEVEL
+    level = CHESS_LEVELS[level_index]
+    blunder = float(level["blunder"])
+    if blunder > 0 and random.random() < blunder:
+        moves = list(board.legal_moves)
+        return (random.choice(moves) if moves else None), "blunder"
+    depth = int(level["depth"])
+    if depth > 0:
+        move, name = await engine_best_move(board, depth)
+        if move is not None:
+            return move, name
+        log.warning("engine unreachable at depth %s, using the local search instead", depth)
+    move = await asyncio.to_thread(local_best_move, board, max(1, int(level["plies"])))
+    return move, "local"
+
+
+def result_text(board: "chess.Board", human_color: bool = True) -> str:
     outcome = board.outcome()
     if outcome is None:
         return ""
     if outcome.winner is None:
         return "تعادل."
-    if outcome.winner == chess.BLACK:
-        return "كش مات عليك، أنا كسبت الجيم ده."
-    return "كش مات! كسبتني، جامد والله."
+    if outcome.winner == human_color:
+        return "كش مات! كسبتني، جامد والله."
+    return "كش مات عليك، أنا كسبت الجيم ده."
 
 
 def describe_position(board: "chess.Board") -> str:
@@ -1131,11 +1229,11 @@ def last_uci(board: "chess.Board") -> str:
     return board.move_stack[-1].uci() if board.move_stack else ""
 
 
-async def board_png(board: "chess.Board", last_move_uci: str = "") -> Optional[bytes]:
+async def board_png(board: "chess.Board", last_move_uci: str = "", color: str = "white") -> Optional[bytes]:
     """Lichess draws the position as a GIF; Telegram needs a photo, so convert frame 1 to PNG."""
     if Image is None:
         return None
-    params = {"fen": board.fen(), "color": "white"}
+    params = {"fen": board.fen(), "color": "black" if color == "black" else "white"}
     if last_move_uci:                      # an empty lastMove= is a 400 on their side
         params["lastMove"] = last_move_uci
     try:
@@ -1159,10 +1257,14 @@ async def board_png(board: "chess.Board", last_move_uci: str = "") -> Optional[b
 
 
 async def send_board(
-    message, board: "chess.Board", note: str = "", last_move_uci: str = ""
+    message, board: "chess.Board", note: str = "", last_move_uci: str = "",
+    flip: bool = False,
 ) -> None:
-    """Picture first, monospace text if the picture cannot be fetched or sent."""
-    png = await board_png(board, last_move_uci)
+    """Picture first, monospace text if the picture cannot be fetched or sent.
+
+    flip draws the board from black's side, for a game where the human has black.
+    """
+    png = await board_png(board, last_move_uci, "black" if flip else "white")
     if png:
         try:
             await message.reply_photo(
@@ -1185,14 +1287,15 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
     human_gave_check = board.is_check()      # before the engine answers
     await react(message, CHESS_MOVE_REACTION)
     if board.is_game_over():
-        note = f"نقلتك {human_san}. {result_text(board)}"
+        note = f"نقلتك {human_san}. {result_text(board, state.human_color)}"
         outcome = board.outcome()
-        if outcome is not None and outcome.winner == chess.WHITE:
+        if outcome is not None and outcome.winner == state.human_color:
             extra = frustration_line(message.chat.id)      # it just lost: sometimes it grumbles
             if extra:
                 note += "\n" + extra
-        await send_board(message, board, note, last_move_uci=move.uci())
-        await react(message, win_reaction(board))
+        await send_board(message, board, note, last_move_uci=move.uci(),
+                         flip=state.human_color == chess.BLACK)
+        await react(message, win_reaction(board, state.human_color))
         await maybe_send_sticker(message, force=True)
         return
 
@@ -1203,7 +1306,7 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
             await context.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
         except TelegramError:
             pass
-        engine_move, _name = await engine_best_move(board)
+        engine_move, _source = await pick_bot_move(board, state.level)
         if engine_move is None:
             engine_move = random.choice(list(board.legal_moves))
             engine_note = " المحرك وقع دلوقتي، فاخترت نقلة عشوائية."
@@ -1225,11 +1328,11 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
         impressed = reaction_line(message.chat.id, IMPRESSED_LINES, IMPRESSED_CHANCE)
     comment = "" if impressed else pick_commentary(bucket)
     note = f"نقلتك {human_san}. لعبت {bot_san}.{engine_note}"
-    tail = result_text(board)
+    tail = result_text(board, state.human_color)
     win_extra = ""
     if tail:
         outcome = board.outcome()
-        if outcome is not None and outcome.winner == chess.BLACK:
+        if outcome is not None and outcome.winner != state.human_color:
             win_extra = reaction_line(message.chat.id, WIN_LINES, WIN_CHANCE)
     if win_extra:
         impressed = ""                      # one reaction line at most
@@ -1241,9 +1344,10 @@ async def play_human_move(message, context, state: ChatState, board: "chess.Boar
         note = f"{note}\n{win_extra}"
     elif impressed:
         note = f"{note}\n{impressed}"
-    await send_board(message, board, note, last_move_uci=last_uci(board))
+    await send_board(message, board, note, last_move_uci=last_uci(board),
+                     flip=state.human_color == chess.BLACK)
     if tail:
-        await react(message, win_reaction(board))
+        await react(message, win_reaction(board, state.human_color))
         await maybe_send_sticker(message, force=True)
 
 
@@ -1475,11 +1579,11 @@ def frustration_line(chat_id: int, chance: Optional[float] = None) -> str:
     return reaction_line(chat_id, FRUSTRATION_LINES, FRUSTRATION_CHANCE if chance is None else chance)
 
 
-def win_reaction(board: "chess.Board") -> str:
+def win_reaction(board: "chess.Board", human_color: bool = True) -> str:
     outcome = board.outcome()
     if outcome is None or outcome.winner is None:
         return "🤝"
-    return HUMAN_WIN_REACTION if outcome.winner == chess.WHITE else BOT_WIN_REACTION
+    return HUMAN_WIN_REACTION if outcome.winner == human_color else BOT_WIN_REACTION
 
 
 # --------------------------------------------------------------------------- #
@@ -1496,12 +1600,12 @@ def help_text(mention: str) -> str:
         "/games — قائمة الألعاب\n"
         "/top — ترتيب النقاط في كل الألعاب\n"
         "/me — تفاصيل نقاطك\n"
-        "/prayer — الأذان في الجروب (on / off / city)\n"
+        "/prayer — الأذان في الجروب (on / off / city / test)\n"
         "/help — الرسالة دي\n"
         "/reset — أنسى الكلام اللي فات وأبدأ معاك من جديد\n"
         "/stop — أوقف اللعبة الشغالة\n\n"
         "الشطرنج:\n"
-        "/chess — نبدأ جيم، انت الأبيض وأنا الأسود\n"
+        "/chess — اختار مستوى الخصم ونلعب (اللون عشوائي)\n"
         "/board — اللوحة الحالية\n"
         "/resign — تسيب الجيم\n"
         "/analyze — ابعت ملف PGN وأنا أحلله نقلة نقلة\n"
@@ -1555,6 +1659,21 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await message.reply_text("تمام، مسحت اللي فات من دماغي. نبدأ من جديد ♟️")
 
 
+CHESS_MENU_TEXT = (
+    "♟️ اختار مستوى الخصم:\n"
+    "كل مستوى أذكى من اللي قبله: بيفكر أعمق، وبيغلط أقل.\n"
+    "الأرقام على الزراير تقريبية، مش مقياس رسمي. واللون بيتحدد عشوائي كل جيم."
+)
+
+
+def chess_level_keyboard() -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(f"{level['label']} — {level['elo']}", callback_data=f"chess:lvl:{index}")]
+        for index, level in enumerate(CHESS_LEVELS)
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
 async def cmd_chess(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     message = update.effective_message
@@ -1563,15 +1682,61 @@ async def cmd_chess(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if geo_get(chat.id) is not None or spy_get(chat.id) is not None or other_game_running(chat.id):
         await _safe_reply(message, "فيه لعبة تانية شغالة. خلصوها الأول وبعدها نلعب شطرنج.")
         return
-    state = get_state(chat.id)
+    await message.reply_text(CHESS_MENU_TEXT, reply_markup=chess_level_keyboard())
+
+
+async def start_chess_game(bot, chat, state: ChatState, message, level_index: int) -> None:
+    """Deal a fresh board: chosen level, random colour, and the bot opens when it is white."""
     state.board = chess.Board()
     state.thinking = False
-    await send_board(
-        message,
-        state.board,
-        "يلا نلعب. انت الأبيض وأنا الأسود.\n"
-        "ابعت نقلتك زي e4 أو Nf3 أو e2e4، ولو النقلة غلط هقولك.",
-    )
+    state.level = max(0, min(len(CHESS_LEVELS) - 1, int(level_index)))
+    state.human_color = random.choice((chess.WHITE, chess.BLACK))
+    level = CHESS_LEVELS[state.level]
+    human_side = "الأبيض" if state.human_color == chess.WHITE else "الأسود"
+    bot_side = "الأسود" if state.human_color == chess.WHITE else "الأبيض"
+    note = f"يلا نلعب. المستوى: {level['label']}.\nانت {human_side} وأنا {bot_side}."
+    if state.human_color == chess.WHITE:
+        note += "\nابعت نقلتك زي e4 أو Nf3، ولو النقلة غلط هقولك."
+        await send_board(message, state.board, note)
+        return
+    # the bot has white: it opens the game
+    state.thinking = True
+    try:
+        try:
+            await bot.send_chat_action(chat.id, ChatAction.TYPING)
+        except TelegramError:
+            pass
+        move, _source = await pick_bot_move(state.board, state.level)
+        if move is None:
+            move = random.choice(list(state.board.legal_moves))
+        opening_san = state.board.san(move)
+        state.board.push(move)
+    finally:
+        state.thinking = False
+    note += f"\nبدأت أنا بـ {opening_san}. دورك انت."
+    await send_board(message, state.board, note, last_move_uci=last_uci(state.board), flip=True)
+
+
+async def on_chess_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    await query.answer()
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[1] != "lvl":
+        return
+    try:
+        level_index = int(parts[2])
+    except ValueError:
+        return
+    if not 0 <= level_index < len(CHESS_LEVELS):
+        return
+    chat = query.message.chat
+    state = get_state(chat.id)
+    if geo_get(chat.id) is not None or spy_get(chat.id) is not None or other_game_running(chat.id):
+        await query.message.reply_text("فيه لعبة تانية شغالة. خلصوها الأول وبعدها نلعب شطرنج.")
+        return
+    await start_chess_game(context.bot, chat, state, query.message, level_index)
 
 
 async def cmd_board(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1584,12 +1749,13 @@ async def cmd_board(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _safe_reply(message, "مفيش جيم شغال دلوقتي. اكتب /chess ونبدأ.")
         return
     if state.board.is_game_over():
-        note = result_text(state.board) or "الجيم خلص. اكتب /chess لو عايز جيم جديد."
-    elif state.board.turn == chess.WHITE:
-        note = "دورك انت (الأبيض)."
+        note = result_text(state.board, state.human_color) or "الجيم خلص. اكتب /chess لو عايز جيم جديد."
+    elif state.board.turn == state.human_color:
+        note = "دورك انت (" + ("الأبيض" if state.human_color == chess.WHITE else "الأسود") + ")."
     else:
-        note = "دوري أنا (الأسود)، استنى ثانية."
-    await send_board(message, state.board, note, last_move_uci=last_uci(state.board))
+        note = "دوري أنا (" + ("الأسود" if state.human_color == chess.WHITE else "الأبيض") + ")، استنى ثانية."
+    await send_board(message, state.board, note, last_move_uci=last_uci(state.board),
+                     flip=state.human_color == chess.BLACK)
 
 
 async def cmd_resign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1620,7 +1786,7 @@ def join_greeting(mention: str) -> str:
         f"نادوني بـ {mention} أو اعملوا reply على رسالة مني وأنا أرد. "
         "ومش هرد على كل رسالة، عشان ده جروب مش محاضرة.\n\n"
         "اللي معايا:\n"
-        "• /chess — جيم شطرنج، انت الأبيض وأنا الأسود\n"
+        "• /chess — جيم شطرنج، تختار المستوى واللون عشوائي\n"
         "• /spy — مين الجاسوس\n"
         "• /flags — علم أي بلد؟\n"
         "• /places — المكان ده في أي بلد؟\n"
@@ -1687,7 +1853,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if addressed:
                 await _safe_reply(message, "استنى ثانية، بفكر في نقلتي.")
             return
-        if board.turn == chess.WHITE:
+        if board.turn == state.human_color:
             move = parse_move(board, text)
             if move is not None:
                 if is_duplicate(state, text, now):
@@ -4595,6 +4761,29 @@ def hadith_of_the_day(day: str) -> tuple:
     return HADITHS[stamp % len(HADITHS)]
 
 
+def hadith_number(day: str) -> int:
+    """1-based place of that day's hadith in the rotation, so a moving list is visible."""
+    try:
+        stamp = datetime.date.fromisoformat(day).toordinal()
+    except ValueError:
+        stamp = 0
+    return stamp % len(HADITHS) + 1
+
+
+def prayer_day(chat_id: int) -> str:
+    """The date the rotation is on for this chat: the city's own date once we know its zone."""
+    settings = prayer_settings(chat_id)
+    city = str(settings.get("city") or PRAYER_CITY)
+    country = str(settings.get("country") or PRAYER_COUNTRY)
+    cached = _prayer_cache.get(f"{city}|{country}")
+    if cached is not None:
+        try:
+            return prayer_city_local(str(cached.get("tz") or "")).strftime("%Y-%m-%d")
+        except Exception:  # noqa: BLE001 - a bad zone just means the server date
+            pass
+    return datetime.date.today().strftime("%Y-%m-%d")
+
+
 def prayer_city_local(tz_name: str):
     try:
         from zoneinfo import ZoneInfo
@@ -4641,6 +4830,14 @@ def prayer_text(key: str, name: str, chat_id: int, day: str) -> str:
         f"{PRAYER_FAJR_LINE}.\n\n"
         f"قال رسول الله ﷺ: «{hadith}»\n"
         f"{source}"
+    )
+
+
+def prayer_preview_text(chat_id: int) -> str:
+    """Today's Fajr message with a test banner on top. Nothing is recorded as sent."""
+    return (
+        "🧪 تجربة — دي معاينة لرسالة الفجر، مش أذان حقيقي، ومفيش حاجة اتسجلت إنها اتبعتت.\n\n"
+        + prayer_text("Fajr", "الفجر", chat_id, prayer_day(chat_id))
     )
 
 
@@ -4726,14 +4923,17 @@ def prayer_start(app) -> None:
 def prayer_status_text(chat_id: int) -> str:
     settings = prayer_settings(chat_id)
     state = "شغال ✅" if settings.get("enabled") else "مقفول ❌"
+    day = prayer_day(chat_id)
     return (
         f"🕌 الأذان في الجروب: {state}\n"
         f"المدينة: {settings.get('city')} — {settings.get('country')}\n"
-        f"الصلوات: الفجر والظهر والعصر والمغرب والعشاء (مفيش رسالة للشروق).\n\n"
+        f"الصلوات: الفجر والظهر والعصر والمغرب والعشاء (مفيش رسالة للشروق).\n"
+        f"حديث النهاردة رقم {hadith_number(day)} من {len(HADITHS)} — بيتغيّر كل يوم بعد الفجر.\n\n"
         "الأوامر:\n"
         "/prayer on — شغّل الأذان\n"
         "/prayer off — اقفله\n"
-        "/prayer city Cairo — غيّر المدينة (اكتبها إنجليزي، والأفضل معاها البلد: /prayer city Cairo, Egypt)"
+        "/prayer city Cairo — غيّر المدينة (اكتبها إنجليزي، والأفضل معاها البلد: /prayer city Cairo, Egypt)\n"
+        "/prayer test — يبعتلك رسالة الفجر بتاعة النهاردة هنا كمعاينة، من غير ما يتسجل إنها اتبعتت"
     )
 
 
@@ -4753,6 +4953,9 @@ async def cmd_prayer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await _safe_reply(message, "تمام، الأذان شغال في الجروب 🕌 " + str(settings.get("city")))
         else:
             await _safe_reply(message, "قفلت الأذان في الجروب. ترجع بأي وقت بـ /prayer on.")
+        return
+    if action in ("test", "تجربة", "preview"):
+        await _safe_reply(message, prayer_preview_text(chat.id))
         return
     if action in ("city", "المدينة") and len(parts) > 2:
         wanted = parts[2].strip()
@@ -4803,7 +5006,7 @@ async def post_init(app: Application) -> None:
                 ("help", "إزاي تناديني وإيه الأوامر"),
                 ("games", "قائمة الألعاب"),
                 ("reset", "أنسى الكلام اللي فات"),
-                ("chess", "نبدأ جيم شطرنج"),
+                ("chess", "شطرنج — اختار المستوى"),
                 ("board", "اللوحة الحالية"),
                 ("resign", "تسيب الجيم"),
                 ("analyze", "تحليل ملف PGN"),
@@ -4866,6 +5069,7 @@ def build_application() -> Application:
     app.add_handler(CallbackQueryHandler(allowed_handler(on_geo_callback), pattern=r"^geo:"))
     app.add_handler(CallbackQueryHandler(allowed_handler(on_xo_callback), pattern=r"^xo:"))
     app.add_handler(CallbackQueryHandler(allowed_handler(on_games_callback), pattern=r"^games:"))
+    app.add_handler(CallbackQueryHandler(allowed_handler(on_chess_callback), pattern=r"^chess:"))
     app.add_handler(CallbackQueryHandler(allowed_handler(on_pgn_review_callback), pattern=r"^pgn(?:page)?:"))
     app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS,
