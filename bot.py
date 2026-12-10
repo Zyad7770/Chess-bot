@@ -345,7 +345,7 @@ def allowed_handler(handler):
 class ChatState:
     __slots__ = (
         "history", "reply_times", "last_hash", "last_hash_at", "last_notice_at",
-        "board", "thinking", "last_chime_at", "level", "human_color",
+        "board", "thinking", "last_chime_at", "level", "human_color", "analyse_wait",
     )
 
     def __init__(self) -> None:
@@ -353,6 +353,7 @@ class ChatState:
         self.board: Optional["chess.Board"] = None   # live game for this chat
         self.level: int = CHESS_DEFAULT_LEVEL        # strength of the bot's side
         self.human_color: bool = True                # chess.WHITE unless the menu dealt black
+        self.analyse_wait: float = 0.0               # monotonic time we asked for a game to analyse
         self.thinking: bool = False                  # engine is moving
         self.reply_times: Deque[float] = deque(maxlen=RATE_LIMIT_REPLIES + 1)
         self.last_hash: Optional[str] = None
@@ -1609,10 +1610,11 @@ def help_text(mention: str) -> str:
         "/reset — أنسى الكلام اللي فات وأبدأ معاك من جديد\n"
         "/stop — أوقف اللعبة الشغالة\n\n"
         "الشطرنج:\n"
-        "/chess — اختار مستوى الخصم ونلعب (اللون عشوائي)\n"
+        "/games — الألعاب، والشطرنج جوّاها (تحليل أو لعب)\n"
+        "/chess — نلعب على طول: اختار المستوى (اللون عشوائي)\n"
         "/board — اللوحة الحالية\n"
         "/resign — تسيب الجيم\n"
-        "/analyze — ابعت ملف PGN وأنا أحلله نقلة نقلة\n"
+        "/analyze — تحليل مباراة: ابعت ملف PGN، أو الصق النص، أو لينك Lichess/Chess.com\n"
         "وانت بتلعب مش محتاج تناديني: ابعت النقلة لوحدها زي e4 أو Nf3.\n\n"
         "مين الجاسوس:\n"
         "/spy — جولة جديدة (٣ لـ ١٢ لاعب)\n"
@@ -1672,6 +1674,19 @@ CHESS_MENU_TEXT = (
 )
 
 
+CHESS_SUBMENU_TEXT = (
+    "♟️ الشطرنج — نلعب ولا نحلل مباراة؟\n"
+    "«تحليل» بيفتحلك تحليل مباراة لعبتها (PGN أو لينك Lichess/Chess.com)، و«نلعب» بيفتح مستويات الخصم."
+)
+
+
+def chess_submenu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔍 تحليل مباراة", callback_data="chess:an")],
+        [InlineKeyboardButton("♟️ نلعب", callback_data="chess:play")],
+    ])
+
+
 def chess_level_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(f"{level['label']} — {level['elo']}", callback_data=f"chess:lvl:{index}")]
@@ -1729,7 +1744,15 @@ async def on_chess_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     await query.answer()
     parts = (query.data or "").split(":")
-    if len(parts) != 3 or parts[1] != "lvl":
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "an":
+        get_state(query.message.chat.id).analyse_wait = time.monotonic()
+        await query.message.reply_text(ANALYSE_HELP)
+        return
+    if action == "play":
+        await query.message.reply_text(CHESS_MENU_TEXT, reply_markup=chess_level_keyboard())
+        return
+    if len(parts) != 3 or action != "lvl":
         return
     try:
         level_index = int(parts[2])
@@ -1840,6 +1863,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = (message.text or message.caption or "").strip()
     if not text:
         return
+    raw_text = text                      # a pasted PGN keeps its line breaks; strip_mention does not
 
     in_group = chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     addressed = True if not in_group else is_for_me(message, context.bot)
@@ -1851,6 +1875,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = text[:MAX_INPUT_CHARS]
     state = get_state(chat.id)
     now = time.monotonic()
+
+    # ---- the analyse prompt is open: a pasted PGN or a game link is the answer
+    if state.analyse_wait:
+        if now - state.analyse_wait > ANALYSE_WAIT_SECONDS:
+            state.analyse_wait = 0.0
+        elif looks_like_pgn(raw_text) or "lichess.org" in text or "chess.com" in text \
+                or text.startswith(("http://", "https://")):
+            state.analyse_wait = 0.0
+            await handle_analysis_input(message, context, raw_text[:ANALYSE_MAX_CHARS])
+            return
 
     # ---- chess: while a game is live, a plain move is enough (no mention needed)
     board = state.board
@@ -3403,6 +3437,10 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if chat is None or message is None or user is None:
         return
+    if get_state(chat.id).analyse_wait:
+        get_state(chat.id).analyse_wait = 0.0
+        await _safe_reply(message, "تمام، لغيت التحليل. ابعت /games لو عايز ترجع للشطرنج.")
+        return
     if geo_get(chat.id) is not None:
         geo_clear(chat.id)
         await _safe_reply(message, "قفلت جولة الجغرافيا. اكتبوا /flags أو /places لجولة جديدة.")
@@ -3527,15 +3565,311 @@ def other_game_running(chat_id: int) -> bool:
 _PGN_REVIEW_SESSIONS: "OrderedDict[str, dict]" = OrderedDict()
 
 
-async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Explain how to submit a PGN file for Stockfish analysis."""
-    message = update.effective_message
-    if message:
-        await _safe_reply(
-            message,
-            "♟️ ابعت ملف المباراة بصيغة PGN هنا، وأنا هحلله نقلة نقلة باستخدام Stockfish.\n"
-            "هطلعلك الأخطاء والهفوات وأفضل النقلات، ولو ظهرت نقلة مميزة هقولك: «زياد مبسوط بيك ❤️»."
+# --------------------------------------------------------------------------- #
+# Chess analysis: a pasted PGN, a .pgn link, a Lichess or Chess.com game link
+# --------------------------------------------------------------------------- #
+ANALYSE_WAIT_SECONDS = 600              # how long a "send me the game" tap stays open
+ANALYSE_MAX_CHARS = 200_000             # a PGN longer than this is not a game, it is an attack
+PGN_URL_TIMEOUT = 25.0
+HTTP_USER_AGENT = "chess-club-bot/1.0 (+telegram chess club bot)"
+LICHESS_EXPORT_URL = "https://lichess.org/game/export/{game_id}"
+CHESSCOM_CALLBACK_URL = "https://www.chess.com/callback/live/game/{game_id}"
+CHESSCOM_ARCHIVE_URL = "https://api.chess.com/pub/player/{user}/games/{year}/{month}"
+LICHESS_GAME_RE = re.compile(r"lichess\.org/(?:game/export/)?([A-Za-z0-9]{8})(?:[/#?]|$)")
+CHESSCOM_GAME_RE = re.compile(r"chess\.com/(?:game/)?(?:live|daily)/(\d+)")
+# lichess.org/<word> is a page, not a game: these are the words we must not treat as ids
+_LICHESS_PAGES = {
+    "analysis", "practice", "training", "broadcast", "streamer", "tournament", "swiss",
+    "simul", "patron", "features", "coach", "team", "study", "paste", "editor",
+    "opening", "games", "player", "forum", "blog", "learn", "video", "search",
+    "account", "inbox", "notify", "relay", "report", "appeal", "support", "contact",
+    "mobile", "verify", "challenge", "source", "costs", "translation", "mod", "perf",
+    "stats", "signup", "login", "faq", "ads", "terms", "privacy",
+}
+ANALYSE_HELP = (
+    "🔍 ابعتلي المباراة اللي عايز أحللها، بأي طريقة من دول:\n"
+    "• الصق نص الـPGN هنا على طول\n"
+    "• لينك مباراة على Lichess\n"
+    "• لينك مباراة على Chess.com\n"
+    "• لينك مباشر لملف .pgn\n"
+    "• أو ارفع ملف .pgn زي الأول"
+)
+ANALYSE_INPUT_ERROR = (
+    "مش عارف أقرأ ده. ابعت نص PGN، أو لينك مباراة Lichess أو Chess.com، "
+    "أو لينك لملف .pgn، أو ارفع الملف نفسه."
+)
+
+
+def looks_like_pgn(text: str) -> bool:
+    head = (text or "").lstrip()
+    return head.startswith("[Event") or head.startswith("[Site") or ("[Event " in head and "1." in head)
+
+
+async def _http_get_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = PGN_URL_TIMEOUT):
+    """(status, content_type, body). A network failure comes back as status 0, never as an exception."""
+    merged = {"User-Agent": HTTP_USER_AGENT}
+    if headers:
+        merged.update(headers)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=merged) as client:
+            response = await client.get(url)
+        return response.status_code, response.headers.get("content-type", ""), response.text
+    except Exception as exc:  # noqa: BLE001 - the caller turns this into a plain sentence
+        log.warning("fetch %s failed: %s", url, exc)
+        return 0, "", ""
+
+
+async def _chesscom_pgn(game_id: str):
+    """Chess.com has no single-game PGN endpoint: read the game, then its player's monthly archive."""
+    status, _ctype, body = await _http_get_text(
+        CHESSCOM_CALLBACK_URL.format(game_id=game_id), {"Accept": "application/json"}
+    )
+    if status == 0:
+        return None, "مش قادر أوصل لـ Chess.com دلوقتي (مشكلة شبكة). جرّب تاني بعد شوية."
+    if status != 200:
+        return None, (
+            f"Chess.com مش راضي يديني بيانات المباراة دي (كود {status}). "
+            "نزّل الـPGN من زرار Download في صفحة المباراة وابعتهولي، أو ابعت لينك Lichess."
         )
+    try:
+        headers = (json.loads(body).get("game") or {}).get("pgnHeaders") or {}
+    except ValueError:
+        return None, "Chess.com رجّع رد مش مفهوم، مش قادر أطلع منه المباراة."
+    white = str(headers.get("White") or "").strip()
+    date = str(headers.get("Date") or "").strip()
+    if not white or len(date) < 7 or not date[:4].isdigit() or not date[5:7].isdigit():
+        return None, "مش قادر أعرف اللاعب والتاريخ من لينك Chess.com ده، فمش هعرف أجيب المباراة."
+    status, _ctype, body = await _http_get_text(
+        CHESSCOM_ARCHIVE_URL.format(user=white, year=date[:4], month=date[5:7]),
+        {"Accept": "application/json"},
+    )
+    if status == 0:
+        return None, "مش قادر أوصل لأرشيف Chess.com دلوقتي (مشكلة شبكة). جرّب تاني."
+    if status != 200:
+        return None, f"مش قادر أجيب أرشيف مباريات {white} من Chess.com (كود {status})."
+    try:
+        games = json.loads(body).get("games") or []
+    except ValueError:
+        return None, "أرشيف Chess.com رجّع رد مش مفهوم."
+    for item in games:
+        if str(item.get("url") or "").rstrip("/").endswith("/" + game_id):
+            pgn = str(item.get("pgn") or "")
+            if looks_like_pgn(pgn):
+                return pgn, None
+    return None, (
+        f"لقيت أرشيف {white} بس المباراة دي مش جوّاه (ممكن تكون أقدم من الشهر ده). "
+        "نزّل الـPGN من صفحة المباراة وابعتهولي."
+    )
+
+
+async def resolve_game_pgn(text: str):
+    """(pgn, error). Exactly one of the two is None. Every failure comes back as words, never a silence."""
+    text = (text or "").strip()
+    if not text:
+        return None, ANALYSE_INPUT_ERROR
+    if looks_like_pgn(text):
+        return text, None
+    match = LICHESS_GAME_RE.search(text)
+    if match and match.group(1).lower() not in _LICHESS_PAGES:
+        status, _ctype, body = await _http_get_text(
+            LICHESS_EXPORT_URL.format(game_id=match.group(1)), {"Accept": "application/x-chess-pgn"}
+        )
+        if status == 0:
+            return None, "مش قادر أوصل لـ Lichess دلوقتي (مشكلة شبكة). جرّب تاني بعد شوية."
+        if status == 404:
+            return None, "Lichess مش لاقي مباراة بالكود ده (404). اتأكد إن اللينك مظبوط."
+        if status != 200:
+            return None, f"Lichess رفض الطلب (كود {status}). جرّب تاني بعد شوية."
+        if not looks_like_pgn(body):
+            return None, "Lichess رجّع رد مش PGN، مش قادر أحلل المباراة دي."
+        return body, None
+    match = CHESSCOM_GAME_RE.search(text)
+    if match:
+        return await _chesscom_pgn(match.group(1))
+    if text.startswith(("http://", "https://")):
+        status, _ctype, body = await _http_get_text(text)
+        if status == 0:
+            return None, "مش قادر أوصل للينك ده (مشكلة شبكة). جرّب تاني بعد شوية."
+        if status != 200:
+            return None, f"اللينك ده رجّع كود {status}، مش قادر أجيب منه ملف."
+        if not looks_like_pgn(body):
+            return None, "اللينك ده مش ملف PGN (الرد مفيهوش نقلات شطرنج)."
+        return body, None
+    return None, ANALYSE_INPUT_ERROR
+
+
+def _label_for_loss(loss: int, is_best: bool):
+    if loss <= 20 and is_best:
+        return "ممتازة", "⭐", "نقلة قوية، دي أحسن نقلة في الوضع ده."
+    if loss <= 40:
+        return "جيدة", "🟢", "نقلة كويسة وحافظت على الوضع."
+    if loss <= 100:
+        return "غير دقيقة", "🟡", "كان فيه اختيار أدق متاح."
+    if loss <= 300:
+        return "خطأ", "🟠", "النقلة دي ضيّعت جزء من الوضع."
+    return "غلطة كبيرة", "🔴", "دي غلطة كبيرة؛ شوف أفضل نقلة مقترحة."
+
+
+def grade_moves_local(game, plies: int = 2):
+    """Grade a whole game with the bot's own search: what each move cost in material."""
+    moves = []
+    board = game.board()
+    for ply, move in enumerate(game.mainline_moves(), 1):
+        if board.is_game_over():
+            break
+        mover = "الأبيض" if board.turn == chess.WHITE else "الأسود"
+        san = board.san(move)
+        best_score, best_move = -10 ** 9, None
+        for candidate in board.legal_moves:
+            board.push(candidate)
+            try:
+                score = -_local_search(board, max(0, plies - 1), -10 ** 9, 10 ** 9, [0])
+            finally:
+                board.pop()
+            if score > best_score:
+                best_score, best_move = score, candidate
+        best_san = board.san(best_move) if best_move is not None else "غير متاح"
+        board.push(move)
+        played_score = -_local_search(board, max(0, plies - 1), -10 ** 9, 10 ** 9, [0])
+        loss = max(0, best_score - played_score)
+        is_best = best_move is not None and move == best_move
+        label, icon, comment = _label_for_loss(loss, is_best)
+        moves.append({
+            "ply": ply, "mover": mover, "san": san, "uci": move.uci(),
+            "fen": board.fen(), "label": label, "icon": icon,
+            "loss": loss, "best_san": best_san, "comment": comment,
+        })
+    return moves
+
+
+async def grade_moves_stockfish(game):
+    """The good path: a real engine, when the host actually has one. Returns [] if it cannot run."""
+    if not STOCKFISH_PATH:
+        return []
+    try:
+        engine = await asyncio.to_thread(chess.engine.SimpleEngine.popen_uci, STOCKFISH_PATH)
+    except Exception as exc:  # noqa: BLE001 - fall back to the local search instead of refusing
+        log.warning("Could not start local Stockfish: %s", exc)
+        return []
+    moves = []
+    board = game.board()
+    try:
+        for ply, move in enumerate(game.mainline_moves(), 1):
+            if board.is_game_over():
+                break
+            mover = "الأبيض" if board.turn == chess.WHITE else "الأسود"
+            san = board.san(move)
+            before = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
+            before_score = before["score"].pov(board.turn).score(mate_score=100000)
+            pv = before.get("pv", [])
+            best_san = board.san(pv[0]) if pv else "غير متاح"
+            is_best = bool(pv and pv[0] == move)
+            board.push(move)
+            after = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
+            after_score = after["score"].pov(not board.turn).score(mate_score=100000)
+            loss = max(0, before_score - after_score)
+            if loss <= 15 and is_best and before_score < 500 and after_score - before_score >= 20:
+                label, icon, comment = "عبقرية", "✨", "زياد مبسوط بيك ❤️"
+            else:
+                label, icon, comment = _label_for_loss(loss, is_best)
+            moves.append({
+                "ply": ply, "mover": mover, "san": san, "uci": move.uci(),
+                "fen": board.fen(), "label": label, "icon": icon,
+                "loss": loss, "best_san": best_san, "comment": comment,
+            })
+    except Exception as exc:  # noqa: BLE001 - a broken engine must not eat the game
+        log.warning("Stockfish analysis failed halfway: %s", exc)
+        return []
+    finally:
+        try:
+            await asyncio.to_thread(engine.quit)
+        except Exception:  # noqa: BLE001 - quitting a dead engine is not an error
+            pass
+    return moves
+
+
+def pgn_counts(moves) -> Dict[str, int]:
+    counts = {"عبقرية": 0, "ممتازة": 0, "جيدة": 0, "غير دقيقة": 0, "خطأ": 0, "غلطة كبيرة": 0}
+    for item in moves:
+        counts[item["label"]] = counts.get(item["label"], 0) + 1
+    return counts
+
+
+async def analyse_pgn_text(message, pgn_text: str) -> None:
+    """Parse, grade and publish one game. Used by the document upload, /analyze text and the menu."""
+    if chess is None:
+        await _safe_reply(message, "الشطرنج مش متاح على السيرفر دلوقتي.")
+        return
+    if len(pgn_text or "") > ANALYSE_MAX_CHARS:
+        await _safe_reply(message, "المباراة دي كبيرة أوي على التحليل. ابعت ملف أصغر.")
+        return
+    try:
+        game = chess.pgn.read_game(io.StringIO(pgn_text))
+    except Exception as exc:  # noqa: BLE001 - bad text is a sentence, not a crash
+        log.warning("could not parse PGN: %s", exc)
+        game = None
+    if game is None or not list(game.mainline_moves()):
+        await _safe_reply(message, "مش قادر أقرأ المباراة دي كـPGN. اتأكد إن فيها النقلات.")
+        return
+    variant = (game.headers.get("Variant") or "Standard").strip()
+    if variant.lower() not in ("standard", "chess", "standard chess"):
+        await _safe_reply(message, f"المباراة دي نوعها «{variant}» — أنا بحلل شطرنج عادي بس.")
+        return
+    await _safe_reply(message, "♟️ استلمت المباراة! بحلل كل نقلة... استنى شوية.")
+    moves = await grade_moves_stockfish(game)
+    engine_used = "stockfish"
+    if not moves:
+        moves = await asyncio.to_thread(grade_moves_local, game)
+        engine_used = "local"
+    if not moves:
+        await _safe_reply(message, "المباراة مفيهاش نقلات أقدر أحللها.")
+        return
+    counts = pgn_counts(moves)
+    token = f"{int(time.time())%1000000:x}{random.randrange(0x100000):05x}"
+    _PGN_REVIEW_SESSIONS[token] = {"moves": moves, "created": time.time()}
+    while len(_PGN_REVIEW_SESSIONS) > _PGN_REVIEW_MAX_SESSIONS:
+        _PGN_REVIEW_SESSIONS.popitem(last=False)
+    headers = game.headers
+    title = f"{headers.get('White','الأبيض')} × {headers.get('Black','الأسود')}"
+    mode_line = (
+        "التحليل بـ Stockfish على السيرفر."
+        if engine_used == "stockfish"
+        else "تحليل سريع من غير Stockfish: بيقيس اللي بتخسره من قطع في كل نقلة."
+    )
+    summary = (
+        f"♟️ <b>تحليل المباراة خلص!</b>\n"
+        f"{escape(title)}\n\n"
+        f"✨ عبقرية: {counts['عبقرية']} | ⭐ ممتازة: {counts['ممتازة']}\n"
+        f"🟢 جيدة: {counts['جيدة']} | 🟡 غير دقيقة: {counts['غير دقيقة']}\n"
+        f"🟠 أخطاء: {counts['خطأ']} | 🔴 هفوات: {counts['غلطة كبيرة']}\n\n"
+        f"{escape(mode_line)}\n"
+        f"اضغط على أي نقلة عشان تشوف صورة الرقعة بعدها وأفضل نقلة."
+    )
+    await message.reply_text(summary, parse_mode="HTML", reply_markup=_pgn_review_keyboard(token, moves, 0))
+
+
+async def handle_analysis_input(message, context, text: str) -> None:
+    """A pasted PGN, a link, or a reply to the analyse prompt."""
+    pgn_text, error = await resolve_game_pgn(text)
+    if pgn_text is None:
+        await _safe_reply(message, error or ANALYSE_INPUT_ERROR)
+        return
+    await analyse_pgn_text(message, pgn_text)
+
+
+async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/analyze on its own explains the ways in; with text or a link it analyses straight away."""
+    message = update.effective_message
+    if message is None:
+        return
+    if message.document is not None:
+        return                              # the document handler owns that one
+    text = (message.text or "").strip()
+    payload = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+    if payload:
+        await handle_analysis_input(message, context, payload)
+        return
+    await _safe_reply(message, ANALYSE_HELP)
 
 
 def _pgn_review_keyboard(token: str, moves: list, page: int = 0) -> InlineKeyboardMarkup:
@@ -3616,7 +3950,7 @@ async def on_pgn_review_callback(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def on_pgn_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Analyse a PGN move by move and publish an interactive move selector."""
+    """Analyse a PGN file move by move and publish an interactive move selector."""
     message = update.effective_message
     if message is None or message.document is None or message.from_user is None:
         return
@@ -3627,98 +3961,17 @@ async def on_pgn_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if doc.file_size and doc.file_size > 2_000_000:
         await _safe_reply(message, "حجم ملف PGN كبير. ابعت ملف أصغر من 2 ميجابايت.")
         return
-    if not STOCKFISH_PATH:
-        await _safe_reply(
-            message,
-            "استلمت ملف المباراة ❤️ لكن تحليل النقلات محتاج Stockfish محلي على السيرفر.\n"
-            "ثبّت Stockfish واضبط STOCKFISH_PATH، وبعدها ابعت الملف تاني."
-        )
-        return
-
-    await _safe_reply(message, "♟️ استلمت المباراة! بحلل كل نقلة واحدة واحدة بـ Stockfish... استنى شوية.")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         raw = await tg_file.download_as_bytearray()
         text_data = bytes(raw).decode("utf-8-sig", errors="replace")
-        pgn_io = io.StringIO(text_data)
-        game = chess.pgn.read_game(pgn_io)
-        if game is None:
-            await _safe_reply(message, "مش قادر أقرأ الملف. اتأكد إنه PGN صحيح وفيه نقلات المباراة.")
-            return
-
-        try:
-            engine = await asyncio.to_thread(chess.engine.SimpleEngine.popen_uci, STOCKFISH_PATH)
-        except Exception as exc:
-            log.warning("Could not start local Stockfish: %s", exc)
-            await _safe_reply(message, "مش قادر أشغّل Stockfish. راجع STOCKFISH_PATH وتأكد إن المحرك متثبت.")
-            return
-
-        counts = {"عبقرية": 0, "ممتازة": 0, "جيدة": 0, "غير دقيقة": 0, "خطأ": 0, "غلطة كبيرة": 0}
-        moves = []
-        board = game.board()
-        try:
-            for ply, move in enumerate(game.mainline_moves(), 1):
-                if board.is_game_over():
-                    break
-                mover = "الأبيض" if board.turn == chess.WHITE else "الأسود"
-                san = board.san(move)
-                before = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
-                before_score = before["score"].pov(board.turn).score(mate_score=100000)
-                pv = before.get("pv", [])
-                best_san = board.san(pv[0]) if pv else "غير متاح"
-                is_best = bool(pv and pv[0] == move)
-                board.push(move)
-                after = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(depth=PGN_ANALYSIS_DEPTH))
-                after_score = after["score"].pov(not board.turn).score(mate_score=100000)
-                loss = max(0, before_score - after_score)
-
-                # Heuristic move labels based on engine evaluation, not Chess.com's proprietary labels.
-                if loss <= 15 and is_best and before_score < 500 and after_score - before_score >= 20:
-                    label, icon = "عبقرية", "✨"
-                    comment = "زياد مبسوط بيك ❤️"
-                elif loss <= 15 and is_best:
-                    label, icon, comment = "ممتازة", "⭐", "نقلة قوية جدًا حسب تقييم Stockfish."
-                elif loss <= 30:
-                    label, icon, comment = "جيدة", "🟢", "نقلة كويسة وحافظت على الوضع بشكل جيد."
-                elif loss <= 70:
-                    label, icon, comment = "غير دقيقة", "🟡", "كان فيه اختيار أدق متاح."
-                elif loss <= 150:
-                    label, icon, comment = "خطأ", "🟠", "النقلة دي ضيّعت جزء من أفضلية الوضع."
-                else:
-                    label, icon, comment = "غلطة كبيرة", "🔴", "دي غلطة كبيرة؛ راجع أفضل نقلة مقترحة."
-                counts[label] += 1
-                moves.append({
-                    "ply": ply, "mover": mover, "san": san, "uci": move.uci(),
-                    "fen": board.fen(), "label": label, "icon": icon,
-                    "loss": loss, "best_san": best_san, "comment": comment,
-                })
-        finally:
-            await asyncio.to_thread(engine.quit)
-
-        if not moves:
-            await _safe_reply(message, "الملف مفيهوش نقلات أقدر أحللها.")
-            return
-
-        token = f"{int(time.time())%1000000:x}{random.randrange(0x100000):05x}"
-        _PGN_REVIEW_SESSIONS[token] = {"moves": moves, "created": time.time()}
-        while len(_PGN_REVIEW_SESSIONS) > _PGN_REVIEW_MAX_SESSIONS:
-            _PGN_REVIEW_SESSIONS.popitem(last=False)
-
-        headers = game.headers
-        title = f"{headers.get('White','الأبيض')} × {headers.get('Black','الأسود')}"
-        summary = (
-            f"♟️ <b>تحليل المباراة خلص!</b>\n"
-            f"{escape(title)}\n\n"
-            f"✨ عبقرية: {counts['عبقرية']} | ⭐ ممتازة: {counts['ممتازة']}\n"
-            f"🟢 جيدة: {counts['جيدة']} | 🟡 غير دقيقة: {counts['غير دقيقة']}\n"
-            f"🟠 أخطاء: {counts['خطأ']} | 🔴 هفوات: {counts['غلطة كبيرة']}\n\n"
-            f"اضغط على أي نقلة عشان تشوف صورة الرقعة بعد تنفيذها وشرح تقييم Stockfish."
-        )
-        await message.reply_text(
-            summary, parse_mode="HTML",
-            reply_markup=_pgn_review_keyboard(token, moves, 0),
-        )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a failed download is a sentence, not a crash
+        log.warning("could not download the PGN file: %s", exc)
+        await _safe_reply(message, "مش قادر أنزّل الملف من تليجرام. جرّب تبعته تاني.")
+        return
+    try:
+        await analyse_pgn_text(message, text_data)
+    except Exception as exc:  # noqa: BLE001 - never let one bad file kill the bot
         log.exception("PGN analysis failed")
         await _safe_reply(message, f"حصلت مشكلة أثناء تحليل الملف: {escape(str(exc)[:250])}")
 
@@ -4396,7 +4649,7 @@ async def on_games_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     elif action == "top":
         await query.message.reply_text(spy_top_text(query.message.chat_id))
     elif action == "chess":
-        await cmd_chess(update, context)
+        await query.message.reply_text(CHESS_SUBMENU_TEXT, reply_markup=chess_submenu_keyboard())
     elif action == "spy":
         await cmd_spy(update, context)
 
@@ -4994,6 +5247,18 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("Update %s caused an error", getattr(update, "update_id", None), exc_info=context.error)
 
 
+# The / menu Telegram shows: exactly these four, in this order, nothing else.
+# Chess lives inside /games now, so it is not a top-level command any more.
+# Every other command still works when somebody types it - it just does not sit in
+# the menu. This tuple is the only place the menu is defined.
+MENU_COMMANDS = (
+    ("start", "ابدأ"),
+    ("help", "الأوامر"),
+    ("games", "الألعاب"),
+    ("prayer", "الأذان"),
+)
+
+
 async def post_init(app: Application) -> None:
     _stickers[:] = load_stickers()
     me = await app.bot.get_me()
@@ -5006,33 +5271,7 @@ async def post_init(app: Application) -> None:
         ",".join(FALLBACK_MODELS) or "-",
     )
     try:
-        await app.bot.set_my_commands(
-            [
-                ("start", "ابدأ الكلام مع البوت"),
-                ("help", "إزاي تناديني وإيه الأوامر"),
-                ("games", "قائمة الألعاب"),
-                ("reset", "أنسى الكلام اللي فات"),
-                ("chess", "شطرنج — اختار المستوى"),
-                ("board", "اللوحة الحالية"),
-                ("resign", "تسيب الجيم"),
-                ("analyze", "تحليل ملف PGN"),
-                ("spy", "مين الجاسوس — جولة جديدة"),
-                ("vote", "صوّت لمين الجاسوس"),
-                ("reveal", "اكشف الجاسوس (للبادي)"),
-                ("word", "كلمتك في مين الجاسوس"),
-                ("next", "الدور على مين يسأل مين"),
-                ("geo", "قائمة ألعاب الجغرافيا"),
-                ("flags", "علم أي بلد؟"),
-                ("places", "مكان ده في أي بلد؟"),
-                ("reverse", "الكلمة المعكوسة"),
-                ("quiz", "تحدي الأسئلة"),
-                ("xo", "إكس أو"),
-                ("stop", "أوقف اللعبة الشغالة"),
-                ("top", "ترتيب النقاط"),
-                ("me", "نقطك انت"),
-                ("prayer", "أوقات الأذان في الجروب"),
-            ]
-        )
+        await app.bot.set_my_commands(list(MENU_COMMANDS))
     except TelegramError as exc:
         log.warning("Could not set bot commands: %s", exc)
     prayer_start(app)
