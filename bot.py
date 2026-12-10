@@ -1589,6 +1589,10 @@ def win_reaction(board: "chess.Board", human_color: bool = True) -> str:
 # --------------------------------------------------------------------------- #
 # Handlers
 # --------------------------------------------------------------------------- #
+# One line, in the owner's own voice, only where somebody is reading about the bot.
+CREDIT_LINE = "من صناعة @Hfjy65t — ولو حابب بوت زي ده لجروبك كلمني."
+
+
 def help_text(mention: str) -> str:
     return (
         "أهلاً 👋 أنا بوت النادي بتاع الجروب.\n\n"
@@ -1625,7 +1629,8 @@ def help_text(mention: str) -> str:
         "/quiz — أسئلة بمراحل\n"
         "/xo — إكس أو ضد البوت أو ضد حد من الجروب\n\n"
         "النقط بتتسجل لكل لعبة، وتقدر تشوف تفاصيلك بـ /me.\n"
-        "مش برد على كل رسالة، بس لما تناديني. وكلامي قصير عشان ده جروب مش محاضرة."
+        "مش برد على كل رسالة، بس لما تناديني. وكلامي قصير عشان ده جروب مش محاضرة.\n\n"
+        f"{CREDIT_LINE}"
     )
 
 
@@ -1638,7 +1643,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"أهلاً بيك في نادي الشطرنج ♟️\n"
         f"ناديني بـ {mention} أو اعمل reply على رسالة مني وأنا أرد.\n"
         f"ولو عايز تلعب: /chess — وأنا هرد عليك بالنقلات واللوحة.\n"
-        f"كل حاجة بالتفصيل في /help."
+        f"كل حاجة بالتفصيل في /help.\n\n"
+        f"{CREDIT_LINE}"
     )
 
 
